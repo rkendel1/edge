@@ -34,12 +34,23 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// A currently free port that this test process has never handed out before.
+/// (The OS can return a just-released port again; without this check two
+/// components of one test, e.g. edge and Pebble, could be given the same port.)
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 pub struct Edge {
