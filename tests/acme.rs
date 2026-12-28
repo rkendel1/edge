@@ -394,3 +394,55 @@ async fn remote_ui_requires_https_domain_and_password() {
     .await;
     assert_eq!(r.status, 401);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_acme_directory_replaces_certificates_now() {
+    let up = upstream("a").await;
+    let mut edge = Edge::configure(temp_dir("acme-switch"), "", "");
+    let Some(pebble) = start_pebble("switch", edge.http_port, edge.https_port) else {
+        skip_or_fail("switching_acme_directory_replaces_certificates_now");
+        return;
+    };
+    let domain = "switch.example.org";
+    let server = pebble.server_config("http-01", "");
+    edge.write_config(&server, &route(domain, up));
+    edge = edge.spawn();
+    wait_for_cert(&edge, &pebble, domain);
+    let root = pebble.issuing_root();
+    let (_, _, _, first) = tls_get(edge.https_port, domain, client_config(&[&root], &[]), "/id")
+        .await
+        .unwrap();
+    // Same CA reached through a different directory URL stands in for staging -> production:
+    // the certificate is well within its validity, so only the CA change can trigger this.
+    assert!(server.contains("127.0.0.1"), "{server}");
+    edge.write_config(
+        &server.replace("https://127.0.0.1:", "https://localhost:"),
+        &route(domain, up),
+    );
+    edge.cli_ok(&["reload"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut replaced = false;
+    while Instant::now() < deadline {
+        let (_, status, _, cert) =
+            tls_get(edge.https_port, domain, client_config(&[&root], &[]), "/id")
+                .await
+                .unwrap();
+        assert_eq!(status, 200, "serving continues during the switch");
+        if cert != first {
+            replaced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        replaced,
+        "certificate from the previous CA was not replaced\n{}",
+        edge.logs()
+    );
+    assert!(
+        edge.logs()
+            .contains("requesting one from https://localhost:"),
+        "{}",
+        edge.logs()
+    );
+}
