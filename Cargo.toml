@@ -1,10 +1,10 @@
 [package]
 name = "edge"
-version = "0.1.0"
+version = "0.2.0-rc.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "A small, single-binary web server and reverse proxy with automatic HTTPS"
-rust-version = "1.85"
+rust-version = "1.88"
 default-run = "edge"
 
 [dependencies]

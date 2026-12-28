@@ -25,6 +25,79 @@ pub fn mapping_schema() -> Value {
     })
 }
 
+/// Names that make a program load or run code chosen by whoever controls the value (dynamic
+/// loader, interpreters, shells, search paths). A mapping may never set them: otherwise anyone
+/// who can write a reference could run code inside the application (security review H3).
+pub fn dangerous_env_name(n: &str) -> bool {
+    // Prefixes: dynamic loaders, interpreters and runtimes that read code, options or trust
+    // settings from the environment.
+    const PREFIXES: [&str; 22] = [
+        "LD_",
+        "DYLD_",
+        "PYTHON",
+        "PERL",
+        "RUBY",
+        "GIT_",
+        "LUA_",
+        "NPM_CONFIG_",
+        "YARN_",
+        "SSL_",
+        "OPENSSL_",
+        "DOTNET_",
+        "CORECLR_",
+        "COMPLUS_",
+        "JAVA",
+        "_JAVA",
+        "JDK_",
+        "PHP",
+        "TCL",
+        "BASH_",
+        "GLIBC_",
+        "MALLOC_",
+    ];
+    const EXACT: [&str; 30] = [
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "IFS",
+        "PATH",
+        "HOME",
+        "SHELL",
+        "TMPDIR",
+        "CLASSPATH",
+        "GCONV_PATH",
+        "LOCPATH",
+        "GOFLAGS",
+        "GOROOT",
+        "GOPATH",
+        "GOTOOLCHAIN",
+        "GOENV",
+        "GOPROXY",
+        "R_PROFILE",
+        "R_PROFILE_USER",
+        "R_ENVIRON",
+        "R_ENVIRON_USER",
+        "PAGER",
+        "EDITOR",
+        "VISUAL",
+        "LESSOPEN",
+        "LESSCLOSE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+    ];
+    let u = n.to_ascii_uppercase();
+    // Node reads options, module paths, CA bundles and TLS switches from NODE_*; NODE_ENV is the
+    // ordinary exception. *_PROXY redirects outbound traffic. XDG_* relocates config.
+    let node = u.starts_with("NODE_") && u != "NODE_ENV";
+    EXACT.contains(&u.as_str())
+        || PREFIXES.iter().any(|p| u.starts_with(p))
+        || node
+        || u.ends_with("_PROXY")
+        || u.starts_with("XDG_")
+}
+
 pub fn valid_var_name(n: &str) -> bool {
     let b = n.as_bytes();
     !b.is_empty()
@@ -113,7 +186,8 @@ fn status_of(e: &ResolverError) -> &'static str {
     match (e.code.as_str(), e.reason.as_deref().unwrap_or("")) {
         (_, r) if r.contains("revoked") => "revoked",
         ("NOT_FOUND", _) => "missing",
-        ("FORBIDDEN", _) | ("UNAUTHORIZED", _) => "forbidden",
+        ("FORBIDDEN", _) => "forbidden",
+        ("UNAUTHORIZED", _) => "unauthenticated",
         _ => "unavailable",
     }
 }
@@ -141,7 +215,19 @@ async fn read_mapping(
     c: &ResolverClient,
     mref: &str,
 ) -> Result<Option<(u64, BTreeMap<String, Value>)>, ResolverError> {
-    match c.call("resolver.resolve", json!({ "ref": mref })).await {
+    read_mapping_as(c, mref, None).await
+}
+
+/// Read a mapping with a specific key (None = Edge's own key).
+async fn read_mapping_as(
+    c: &ResolverClient,
+    mref: &str,
+    key: Option<&str>,
+) -> Result<Option<(u64, BTreeMap<String, Value>)>, ResolverError> {
+    match c
+        .call_with_key("resolver.resolve", json!({ "ref": mref }), key)
+        .await
+    {
         Ok(out) => {
             if out["kind"] != "value" {
                 return Err(ResolverError {
@@ -250,6 +336,8 @@ pub async fn overview(c: &ResolverClient) -> Result<Value, VarsError> {
                     }
                 }
             }
+            // Invalid credentials are never shown as an empty or partial result.
+            Err(e) if e.code == "UNAUTHORIZED" => return Err(e.into()),
             Err(e) if e.authoritative() => {
                 env_state.insert(
                     env.clone(),
@@ -345,6 +433,12 @@ pub async fn set_var(
     let cfg = c.config().clone();
     check_env(&cfg, env)?;
     check_app(app)?;
+    if dangerous_env_name(name) {
+        return Err(bad(
+            format!("{name} cannot be set through a mapping"),
+            "It controls how programs load code (loader, interpreter or search path); set it in the application's own service definition instead.",
+        ));
+    }
     if !valid_var_name(name) {
         return Err(bad(
             format!("invalid variable name {name:?}"),
@@ -613,6 +707,14 @@ pub async fn test_access(
     for (name, r) in &entries {
         let Some(r) = r.as_str() else { continue };
         let s = ref_status(c, r, Some(key)).await;
+        if s["status"] == "unauthenticated" {
+            return Err(VarsError {
+                status: 401,
+                error: "Resolver rejected the supplied application key (UNAUTHORIZED)".into(),
+                hint: "Check the key: it may be mistyped, expired or revoked. Nothing was tested."
+                    .into(),
+            });
+        }
         results.push(json!({"name": name, "ref": r, "read": s["status"], "kind": s["kind"], "error": s["error"]}));
     }
     Ok(
@@ -653,7 +755,42 @@ pub async fn resolve_for_exec(
     app: &str,
     app_key: &str,
 ) -> Result<Vec<(String, String)>, VarsError> {
-    let refs = export(c, env, app).await?;
+    // Everything is read with the APPLICATION's key (security review H4): exec never needs
+    // Edge's own credential, and the application can only use what Resolver grants it.
+    let cfg = c.config().clone();
+    check_env(&cfg, env)?;
+    check_app(app)?;
+    let mref = mapping_ref(&cfg, env, app);
+    let Some((_, entries)) = read_mapping_as(c, &mref, Some(app_key)).await? else {
+        return Err(VarsError {
+            status: 404,
+            error: format!(
+                "{app} has no variables in {env} ({mref} does not exist or this key may not read it)"
+            ),
+            hint: format!("Grant the application key read on {mref}."),
+        });
+    };
+    let mut refs = BTreeMap::new();
+    for (name, r) in entries {
+        if dangerous_env_name(&name) || !valid_var_name(&name) {
+            return Err(VarsError {
+                status: 400,
+                error: format!(
+                    "mapping {mref} sets {name}, which edge vars exec refuses to pass to a program"
+                ),
+                hint: "Remove it from the mapping; nothing was started.".into(),
+            });
+        }
+        let r = r
+            .as_str()
+            .ok_or_else(|| VarsError {
+                status: 400,
+                error: format!("mapping {mref} maps {name} to something that is not a reference"),
+                hint: "Nothing was started.".into(),
+            })?
+            .to_string();
+        refs.insert(name, r);
+    }
     let mut out = Vec::new();
     for (name, r) in refs {
         let first = c
@@ -694,6 +831,46 @@ pub async fn resolve_for_exec(
         out.push((name, value));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod env_name_tests {
+    use super::*;
+
+    #[test]
+    fn code_loading_variables_can_never_be_mapped() {
+        for n in [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "PERL5OPT",
+            "RUBYOPT",
+            "BASH_ENV",
+            "ENV",
+            "JAVA_TOOL_OPTIONS",
+            "PATH",
+            "HOME",
+            "SHELL",
+            "IFS",
+            "GCONV_PATH",
+            "BASH_FUNC_x%%",
+        ] {
+            assert!(dangerous_env_name(n), "{n} must be refused");
+        }
+        for n in [
+            "DATABASE_URL",
+            "API_TOKEN",
+            "NODE_ENV",
+            "PORT",
+            "LOG_LEVEL",
+            "PATHNAME_PREFIX",
+        ] {
+            assert!(!dangerous_env_name(n), "{n} is an ordinary variable");
+        }
+    }
 }
 
 #[cfg(test)]

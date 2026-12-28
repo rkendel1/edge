@@ -48,6 +48,9 @@ pub struct DomainStatus {
     pub last_success: u64,
     #[serde(default)]
     pub last_challenge: String,
+    /// The ACME directory that issued the current certificate (empty: unknown, pre-0.2).
+    #[serde(default)]
+    pub directory: String,
 }
 
 fn status_path(state_dir: &Path, domain: &str) -> PathBuf {
@@ -380,17 +383,32 @@ async fn run_once(app: &App) -> u64 {
             .certs
             .get(&domain)
             .filter(|c| c.source == CertSource::Acme);
-        if let Some(c) = &current {
-            if !needs_renewal(c.not_after, now, s.renew_before_days) {
-                if st.state != "valid" {
-                    st.state = "valid".into();
-                    st.failures = 0;
-                    st.next_attempt = 0;
-                    save_status(&state_dir, &domain, &st);
-                }
-                app.cert_status.lock().unwrap().insert(domain.clone(), st);
-                continue;
+        // A certificate from another CA than the configured one (e.g. after switching from
+        // Let's Encrypt staging to production) is replaced now, not at its normal renewal.
+        let other_ca = !st.directory.is_empty() && st.directory != s.acme_directory;
+        if other_ca && current.is_some() && st.state == "valid" {
+            crate::ev!(
+                Info,
+                "cert",
+                None,
+                "{domain}: certificate was issued by {}; requesting one from {}",
+                st.directory,
+                s.acme_directory
+            );
+            st.next_attempt = 0;
+        }
+        if let Some(c) = &current
+            && !other_ca
+            && !needs_renewal(c.not_after, now, s.renew_before_days)
+        {
+            if st.state != "valid" {
+                st.state = "valid".into();
+                st.failures = 0;
+                st.next_attempt = 0;
+                save_status(&state_dir, &domain, &st);
             }
+            app.cert_status.lock().unwrap().insert(domain.clone(), st);
+            continue;
         }
         if st.next_attempt > now {
             next_wake = next_wake.min(st.next_attempt);
@@ -460,6 +478,7 @@ async fn run_once(app: &App) -> u64 {
                     state: "valid".into(),
                     last_success: util::unix_now(),
                     last_challenge: ch_name.into(),
+                    directory: s.acme_directory.clone(),
                     ..Default::default()
                 };
             }

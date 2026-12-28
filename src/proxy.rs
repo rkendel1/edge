@@ -21,6 +21,14 @@ use crate::warn;
 pub type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
 
 pub fn build_client(connect_timeout: Duration) -> HttpClient {
+    build_client_with_roots(connect_timeout, crate::http_util::webpki_root_store())
+}
+
+/// Like `build_client`, trusting exactly `roots` (certificate and hostname verification stay on).
+pub fn build_client_with_roots(
+    connect_timeout: Duration,
+    roots: rustls::RootCertStore,
+) -> HttpClient {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_connect_timeout(Some(connect_timeout));
@@ -30,7 +38,7 @@ pub fn build_client(connect_timeout: Duration) -> HttpClient {
     ))
     .with_safe_default_protocol_versions()
     .expect("protocol versions")
-    .with_root_certificates(crate::http_util::webpki_root_store())
+    .with_root_certificates(roots)
     .with_no_client_auth();
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
@@ -168,6 +176,7 @@ fn strip_hop_by_hop(h: &mut HeaderMap) {
         h.remove(n);
     }
     h.remove("proxy-connection");
+    h.remove("http2-settings");
 }
 
 fn upgrade_protocol(h: &HeaderMap) -> Option<HeaderValue> {
@@ -179,10 +188,17 @@ fn upgrade_protocol(h: &HeaderMap) -> Option<HeaderValue> {
             v.split(',')
                 .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
         });
-    if conn_upgrade {
-        h.get(header::UPGRADE).cloned()
-    } else {
-        None
+    // Only WebSocket is tunneled: other upgrades (notably h2c) would open a raw channel to the
+    // upstream that bypasses per-request routing and header rules.
+    match h.get(header::UPGRADE) {
+        Some(v)
+            if conn_upgrade
+                && v.to_str()
+                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("websocket")) =>
+        {
+            Some(v.clone())
+        }
+        _ => None,
     }
 }
 
@@ -351,7 +367,7 @@ pub async fn forward(ctx: ProxyCtx<'_>, mut req: Request<Incoming>) -> Response<
     text_response(StatusCode::BAD_GATEWAY, "no upstream available")
 }
 
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub fn error_chain(e: &dyn std::error::Error) -> String {
     let mut s = e.to_string();
     let mut src = e.source();
     while let Some(c) = src {

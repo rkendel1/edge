@@ -64,6 +64,13 @@ Routes and certificates:
   cert retry <domain>                    Retry a failed certificate now (skips backoff)
 
 Operations:
+  doctor [--json] [--strict]             Diagnose binary, server, config, HTTPS, management,
+                                         Resolver (optional) and filesystem: PASS/WARN/FAIL + fixes
+  preflight [--external] [--json]        Check a deployment before starting (ports, account,
+                                         permissions, ACME, UI security, Resolver, backups)
+  backup <dir>                           Back up Edge-owned state (config + history, certificates,
+                                         ACME account, audit, UI password hash) with checksums
+  restore <dir> [--dry-run] [--force]    Verify, then restore a backup (stop edge first)
   status                                 Is the server running? Version, uptime, resources
   health                                 Upstream health per route
   logs [-f] [-n N] [--level L] [--category C] [--route R] [--grep TEXT]
@@ -82,6 +89,10 @@ Config file: --config PATH, else $EDGE_CONFIG, else /etc/edge/edge.toml
 ";
 
 const BOOL_FLAGS: &[&str] = &[
+    "force",
+    "dry-run",
+    "strict",
+    "external",
     "strip-path",
     "spa",
     "browse",
@@ -721,6 +732,7 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
     let args = Args::parse(raw)?;
     let store = ConfigStore::new(config_path(&args));
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("help");
+    drop_root_if_managing(cmd, &args, &store)?;
     if args.has("help") && cmd != "help" {
         print!("{USAGE}");
         return Ok(());
@@ -737,11 +749,21 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "run" => {
             args.only(&[])?;
             let path = store.path.clone();
-            tokio::runtime::Builder::new_multi_thread()
+            let r = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?
-                .block_on(crate::server::run(path))
+                .block_on(crate::server::run(path));
+            if let Err(e) = &r {
+                // Recorded for `edge doctor` (best effort; the state dir may itself be the problem).
+                let state = store
+                    .load()
+                    .map(|c| c.state_dir())
+                    .unwrap_or_else(|_| PathBuf::from(config::DEFAULT_STATE_DIR));
+                let line = json!({"ts": util::unix_now(), "error": e}).to_string();
+                let _ = util::append_line(&state.join("startup-failures.jsonl"), &line, 0o600);
+            }
+            r
         }
         "expose" => cmd_expose(&args, &store),
         "route" => cmd_route(&args, &store),
@@ -749,6 +771,155 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "config" => cmd_config(&args, &store),
         "logs" => cmd_logs(&args, &store),
         "ui" => cmd_ui(&args, &store),
+        // Internal: the unprivileged halves of backup/restore (started by the root CLI).
+        "backup-collect" => {
+            println!("{}", crate::backup::collect(&store)?);
+            Ok(())
+        }
+        "backup-record" => {
+            crate::backup::record(
+                &store,
+                args.pos.get(1).map(|s| s.as_str()).unwrap_or(""),
+                args.pos.get(2).and_then(|n| n.parse().ok()).unwrap_or(0),
+            );
+            Ok(())
+        }
+        "restore-apply" => {
+            args.only(&["force", "state-dir"])?;
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
+                .map_err(|e| e.to_string())?;
+            let payload: serde_json::Value =
+                serde_json::from_str(&input).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                crate::backup::apply(
+                    &payload,
+                    &store,
+                    args.has("force"),
+                    args.get("state-dir").map(std::path::Path::new)
+                )?
+            );
+            Ok(())
+        }
+        "backup" => {
+            args.only(&[])?;
+            let dir = args
+                .pos
+                .get(1)
+                .ok_or("usage: edge backup <new-directory>")?;
+            let target = std::path::Path::new(dir);
+            let m =
+                match service_identity(&store)? {
+                    // Root on an installed host: the service user reads its own files; root only
+                    // writes the backup (a root-owned 0700 directory the service cannot serve).
+                    Some(id) if is_root() => {
+                        let collected: serde_json::Value = serde_json::from_slice(
+                            &as_service_user(id, &store, &["backup-collect"], None)?,
+                        )
+                        .map_err(|e| format!("bad collected data: {e}"))?;
+                        let m = crate::backup::write(&collected, target)?;
+                        let n = m["files"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0)
+                            .to_string();
+                        let _ = as_service_user(id, &store, &["backup-record", dir, &n], None);
+                        m
+                    }
+                    _ => crate::backup::backup(&store, target)?,
+                };
+            println!(
+                "Backup written to {dir} ({} files, mode 0700/0600, SHA-256 manifest).",
+                m["files"].as_array().map(|a| a.len()).unwrap_or(0)
+            );
+            for x in m["excluded"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  not included: {} -> {}",
+                    printable(x["what"].as_str().unwrap_or("")),
+                    printable(x["how"].as_str().unwrap_or(""))
+                );
+            }
+            Ok(())
+        }
+        "restore" => {
+            args.only(&["force", "dry-run", "state-dir"])?;
+            let dir = std::path::Path::new(args.pos.get(1).ok_or(
+                "usage: edge restore <backup-directory> [--dry-run] [--force] [--state-dir DIR]",
+            )?);
+            if args.has("dry-run") {
+                let m = crate::backup::verify(dir)?;
+                println!(
+                    "{}: complete and intact ({} files verified); nothing changed.",
+                    dir.display(),
+                    m["files"].as_array().map(|a| a.len()).unwrap_or(0)
+                );
+                return Ok(());
+            }
+            let r = match service_identity(&store)? {
+                // Root reads and verifies its backup; the service user applies it to its files.
+                Some(id) if is_root() => {
+                    let payload = crate::backup::load_for_restore(dir)?;
+                    let flags: &[&str] = if args.has("force") {
+                        &["restore-apply", "--force"]
+                    } else {
+                        &["restore-apply"]
+                    };
+                    serde_json::from_slice(&as_service_user(
+                        id,
+                        &store,
+                        flags,
+                        Some(payload.to_string().into_bytes()),
+                    )?)
+                    .map_err(|e| format!("bad restore result: {e}"))?
+                }
+                _ => crate::backup::restore(
+                    dir,
+                    &store,
+                    args.has("force"),
+                    args.get("state-dir").map(std::path::Path::new),
+                )?,
+            };
+            println!(
+                "Restored {} files from {}.",
+                r["restored_files"],
+                dir.display()
+            );
+            for x in r["excluded"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  restore separately: {} -> {}",
+                    printable(x["what"].as_str().unwrap_or("")),
+                    printable(x["how"].as_str().unwrap_or(""))
+                );
+            }
+            for x in r["copy_manually"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  copy manually (outside Edge's directories): {} -> {}",
+                    printable(x["from"].as_str().unwrap_or("")),
+                    printable(x["to"].as_str().unwrap_or(""))
+                );
+            }
+            println!("Next: start edge (systemctl start edge), then: edge doctor");
+            Ok(())
+        }
+        "doctor" | "preflight" => {
+            args.only(&["json", "strict", "external"])?;
+            let rep = if cmd == "doctor" {
+                crate::doctor::doctor(&store)
+            } else {
+                crate::doctor::preflight(&store, args.has("external"))
+            };
+            if args.has("json") {
+                println!("{}", serde_json::to_string_pretty(&rep.json(cmd)).unwrap());
+            } else {
+                rep.print(&format!("edge {cmd} ({})", store.path.display()));
+            }
+            if rep.failed(args.has("strict")) {
+                Err(format!("{cmd} found failures"))
+            } else {
+                Ok(())
+            }
+        }
         "vars" => cmd_vars(&args, &store, child),
         "validate" => {
             let cfg = store.load()?;
@@ -970,8 +1141,8 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
             let v = vars_op(store, Method::GET, &[], &[], Value::Null)?;
             let app_f = args.get("app");
             let env_f = args.get("env");
-            if sub == "validate" {
-                if let Some(kf) = args.get("key-file") {
+            if sub == "validate"
+                && let Some(kf) = args.get("key-file") {
                     let usage = "edge vars validate --app A --env E --key-file F";
                     let (app, env) = (need(args, "app", usage)?, need(args, "env", usage)?);
                     let key = std::fs::read_to_string(kf).map_err(|e| format!("{kf}: {e}"))?;
@@ -985,7 +1156,6 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
                     println!("note: {}", t["note"].as_str().unwrap_or(""));
                     return if ok { Ok(()) } else { Err("the application key cannot read every mapped reference".into()) };
                 }
-            }
             for (env, st) in v["environment_state"].as_object().cloned().unwrap_or_default() {
                 if st["status"] != "ok" && env_f.is_none_or(|e| e == env) {
                     eprintln!("warning: environment {env}: {} ({})", st["status"].as_str().unwrap_or(""), st["error"].as_str().unwrap_or(""));
@@ -1105,13 +1275,40 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
             Ok(())
         }
         "exec" => {
-            let usage = "edge vars exec --app A --env E --key-file F -- command [args]";
+            let usage = "edge vars exec --app A --env E --key-file F [--resolver-url URL [--ca-file PEM] [--vars-prefix P]] -- command [args]";
             let (app, env, kf) = (need(args, "app", usage)?, need(args, "env", usage)?, need(args, "key-file", usage)?);
             let Some((cmd, cmd_args)) = child.split_first() else { return Err(usage.into()) };
-            let cfg = store.load()?;
-            let rc = cfg.resolver.as_ref().ok_or("Resolver integration is not configured ([resolver] section)")?;
+            // The application's key is sent to this Resolver, and what it returns becomes the
+            // program's environment. Edge's config belongs to the edge user, so a caller who
+            // doesn't own it must pin everything: with --resolver-url nothing is read from the
+            // config (URL, CA, environment list, mapping prefix: --ca-file, --vars-prefix).
+            let rc = match args.get("resolver-url") {
+                Some(u) => {
+                    config::check_resolver_url(u)?;
+                    let prefix = args.get("vars-prefix").unwrap_or("vars");
+                    if !config::valid_ref_segment(prefix) || !config::valid_ref_segment(env) {
+                        return Err("invalid --vars-prefix or --env".into());
+                    }
+                    config::ResolverConfig::pinned(u, args.get("ca-file").unwrap_or(""), env, prefix)
+                }
+                None => {
+                    let (cfg, owner) = config::read_untrusted(&store.path)?;
+                    // SAFETY: geteuid has no preconditions.
+                    if owner != unsafe { libc::geteuid() } {
+                        return Err(format!(
+                            "{} belongs to another user, who could redirect your application key; pass --resolver-url URL (and --ca-file PEM for a private CA)",
+                            store.path.display()
+                        ));
+                    }
+                    let mut rc = cfg.resolver.ok_or("Resolver integration is not configured ([resolver] section); or pass --resolver-url")?;
+                    if let Some(ca) = args.get("ca-file") {
+                        rc.ca_file = ca.to_string();
+                    }
+                    rc
+                }
+            };
             let key = std::fs::read_to_string(kf).map_err(|e| format!("{kf}: {e}"))?;
-            let c = crate::resolver::ResolverClient::new(rc);
+            let c = crate::resolver::ResolverClient::new(&rc);
             let vals = block_on(crate::vars::resolve_for_exec(&c, env, app, key.trim())).map_err(|e| format!("{}\nhint: {}", e.error, e.hint))?;
             eprintln!("edge: starting {cmd} with {} variables from {app}/{env} (values resolved at start; restart to pick up changes)", vals.len());
             use std::os::unix::process::CommandExt;
@@ -1154,4 +1351,134 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
         }
         _ => Err("usage: edge vars status|list|inspect|set|unset|history|rollback|validate|export|exec|refs|target|rotate|grants (see `edge help`)".into()),
     }
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn read_config_quietly(path: &std::path::Path) -> Option<config::Config> {
+    config::read_untrusted(path).ok().map(|(c, _)| c)
+}
+
+/// The unprivileged user that owns Edge's config directory or state directory (the `edge` user
+/// on an installed host): (uid, primary gid from the passwd entry). None when everything is
+/// owned by root (or nothing is installed yet).
+fn service_identity(store: &ConfigStore) -> Result<Option<(u32, u32)>, String> {
+    let dir = store
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut owners = vec![util::owner_of(dir)];
+    if let Some(cfg) = read_config_quietly(&store.path) {
+        owners.push(util::owner_of(&cfg.state_dir()));
+    }
+    // The system state directory counts even when the config is gone (e.g. deleted before a
+    // restore): root must not write into a tree the service user controls.
+    owners.push(util::owner_of(&config::Config::default().state_dir()));
+    let users: std::collections::BTreeSet<u32> = owners
+        .into_iter()
+        .flatten()
+        .map(|(u, _)| u)
+        .filter(|u| *u != 0)
+        .collect();
+    match users.len() {
+        0 => Ok(None),
+        1 => {
+            let uid = *users.iter().next().unwrap();
+            let gid = util::primary_gid(uid)
+                .ok_or_else(|| format!("uid {uid} owns Edge's files but has no passwd entry"))?;
+            if gid == 0 {
+                return Err(format!(
+                    "the service user (uid {uid}) has primary group root; refusing to act for it"
+                ));
+            }
+            Ok(Some((uid, gid)))
+        }
+        _ => Err(format!(
+            "Edge's config and state directories are owned by different users ({users:?}); fix ownership (sudo edge install) first"
+        )),
+    }
+}
+
+/// Run this binary as the service user and return its stdout.
+fn as_service_user(
+    id: (u32, u32),
+    store: &ConfigStore,
+    args: &[&str],
+    stdin: Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(exe)
+        .arg("--config")
+        .arg(&store.path)
+        .args(args)
+        .uid(id.0)
+        .gid(id.1)
+        .current_dir("/")
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LANG", "C.UTF-8")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start the unprivileged helper ({} as uid {}): {e}; the edge binary must be executable by the service user (e.g. /usr/local/bin/edge, mode 755)", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(), id.0))?;
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&input)
+            .map_err(|e| e.to_string())?;
+    } else {
+        drop(child.stdin.take());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = printable(&String::from_utf8_lossy(&out.stderr));
+        return Err(err.trim().trim_start_matches("error: ").to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// Root must not act on files the service user controls (it could plant symlinks there, or
+/// point the config at files root can read). Commands that only manage Edge's config and state
+/// run as the service user; backup/restore split the work (see above); commands that need root
+/// (install, upgrade, rollback) or whose identity the operator chooses (vars exec) keep it.
+fn drop_root_if_managing(cmd: &str, args: &Args, store: &ConfigStore) -> Result<(), String> {
+    if !is_root() {
+        return Ok(());
+    }
+    let keeps_identity = matches!(
+        cmd,
+        "install" | "upgrade" | "rollback" | "help" | "version" | "backup" | "restore"
+    ) || (cmd == "vars"
+        && args.pos.get(1).map(|s| s.as_str()) == Some("exec"));
+    if keeps_identity {
+        return Ok(());
+    }
+    match service_identity(store)? {
+        Some((uid, _)) if cmd == "run" => Err(format!(
+            "refusing to run the server as root: its config and state belong to uid {uid}. Run it as that user (systemd does: systemctl start edge)"
+        )),
+        Some((uid, gid)) => util::drop_privileges(uid, gid)
+            .map_err(|e| format!("cannot switch to the service user (uid {uid}): {e}")),
+        None => Ok(()),
+    }
+}
+
+/// Strip terminal control characters from text that came from files another user controls
+/// (paths, names), so root's terminal never interprets escape sequences from them.
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
+        .collect()
 }

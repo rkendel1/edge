@@ -88,13 +88,16 @@ These are numbers from one machine, not universal claims. Run `bench/run.sh` on 
 
 ## Documentation
 
+- [Production deployment and checklist](docs/DEPLOYMENT.md)
 - [Installation, first deployment, upgrades](docs/install.md)
 - [Configuration reference](docs/configuration.md), including reverse proxy, static files, domains and HTTPS
 - [CLI reference](docs/cli.md)
 - [Management UI](docs/management-ui.md)
 - [Variables via @appport/resolver (optional)](docs/variables.md)
-- [Operations and troubleshooting](docs/operations.md)
-- [Security](docs/security.md)
+- [Operations and troubleshooting](docs/OPERATIONS.md)
+- [Backup and restore](docs/BACKUP-RESTORE.md)
+- [Security](docs/SECURITY.md)
+- [Resolver integration in production](docs/RESOLVER-INTEGRATION.md)
 - [Architecture](docs/architecture.md) and decision records in [docs/adr/](docs/adr/)
 - [Benchmarks](docs/benchmarks.md)
 

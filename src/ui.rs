@@ -165,13 +165,18 @@ impl UiState {
         self.failures
             .lock()
             .unwrap()
-            .get(&ip)
+            .get(&lockout_key(ip))
             .is_some_and(|(_, until)| *until > util::unix_now())
     }
 
     fn record_failure(&self, ip: IpAddr) {
         let mut f = self.failures.lock().unwrap();
-        let e = f.entry(ip).or_insert((0, 0));
+        if f.len() > 10_000 {
+            // Bounded memory under a distributed attack: keep only active lockouts.
+            let now = util::unix_now();
+            f.retain(|_, (_, until)| *until > now);
+        }
+        let e = f.entry(lockout_key(ip)).or_insert((0, 0));
         e.0 += 1;
         if e.0 >= MAX_FAILURES {
             *e = (0, util::unix_now() + LOCKOUT_SECS);
@@ -399,6 +404,25 @@ async fn handle_inner(
                 .ok()
                 .and_then(|v| v["password"].as_str().map(str::to_string))
                 .unwrap_or_default();
+            // At most two password verifications at a time, host-wide (each is a 600k-iteration
+            // PBKDF2): concurrent guesses queue instead of starving the proxy of CPU, and the
+            // per-address lockout can't be raced by sending many attempts at once.
+            static VERIFY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let Ok(_permit) = tokio::time::timeout(Duration::from_secs(10), VERIFY.acquire()).await
+            else {
+                return error_response(&ApiError::new(
+                    429,
+                    "too many login attempts in progress",
+                    "Try again in a few seconds.",
+                ));
+            };
+            if app.ui.locked_out(peer.ip()) {
+                return error_response(&ApiError::new(
+                    429,
+                    "too many failed logins",
+                    format!("Wait {LOCKOUT_SECS} seconds and try again."),
+                ));
+            }
             let sd = state_dir.clone();
             let ok = tokio::task::spawn_blocking(move || verify_password(&sd, &pw))
                 .await
@@ -412,6 +436,7 @@ async fn handle_inner(
                     "management UI: failed password login from {}",
                     peer.ip()
                 );
+                drop(_permit); // don't hold a verification slot during the delay
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 return error_response(&ApiError::new(401, "wrong password", ""));
             }
@@ -463,7 +488,7 @@ async fn handle_inner(
             .get("x-edge-csrf")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if sent != csrf || !origin_ok(&req) {
+        if !ct_eq(sent.as_bytes(), csrf.as_bytes()) || !origin_ok(&req) {
             return error_response(&ApiError::new(
                 403,
                 "missing or invalid CSRF token",
@@ -511,6 +536,25 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {
                 .await;
         });
     }
+}
+
+/// Failed logins are counted per IPv4 address and per IPv6 /64 (one host usually holds a
+/// whole /64, so per-address counting would let it rotate addresses forever).
+fn lockout_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

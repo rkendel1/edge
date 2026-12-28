@@ -21,7 +21,7 @@ The script:
 3. aborts if the checksum doesn't match,
 4. runs `edge install`.
 
-Environment variables: `EDGE_VERSION=0.1.0` pins a version, and `EDGE_EMAIL=you@example.com` sets the ACME contact.
+Environment variables: `EDGE_VERSION=0.2.0` pins a version, `EDGE_EMAIL=you@example.com` sets the ACME contact, `EDGE_RELEASE_URL` points at a mirror, and `EDGE_INSTALL_ROOT=/path` installs into a directory tree without touching the system (image builds, tests).
 
 To install by hand:
 
@@ -56,7 +56,7 @@ sudo edge expose myapp 3000 --domain example.com
 
 Then:
 
-1. `sudo edge cert list` should show `valid` within a few seconds of DNS resolving. If it shows `failed`, the line under it explains why and how to fix it. See also [operations.md](operations.md#certificates).
+1. `sudo edge cert list` should show `valid` within a few seconds of DNS resolving. If it shows `failed`, the line under it explains why and how to fix it. See also [OPERATIONS.md](OPERATIONS.md#certificates).
 2. `edge status`, `sudo edge health` and `sudo edge logs` show what's happening.
 
 **Without a domain:** `edge expose myapp 3000` serves plain HTTP for any host name on port 80. Add `--domain` later with `edge route update myapp --domain example.com --tls auto`.
@@ -74,13 +74,13 @@ sudo edge rollback                   # back to the previous binary
 
 The upgrade process:
 
-1. Downloads `<release_url>/…/edge-<arch>-linux` and `SHA256SUMS`, and verifies the checksum. Nothing changes on a mismatch.
+1. Downloads `edge-<arch>-linux` and `SHA256SUMS` from the official releases (or `EDGE_RELEASE_URL` in root's environment; never from the config file), and verifies the checksum. Nothing changes on a mismatch. Versions must look like `1.2.3` or `1.2.3-rc.1`; HTTPS downloads never follow a redirect to plain HTTP.
 2. Runs the new binary's `version` self-check. Nothing changes on failure.
 3. Copies the current binary to `edge.prev`, then atomically replaces `/usr/local/bin/edge`.
 4. Restarts the service and waits up to 20 s for the new version to answer on the admin socket.
 5. If it doesn't come up healthy, restores the previous binary automatically, restarts, and reports the failure.
 
-`edge rollback` swaps the current and previous binaries, so running it again undoes the rollback. Configuration and certificates aren't touched by either command; they live in `/etc/edge` and `/var/lib/edge`.
+`edge rollback` swaps the current and previous binaries, so running it again undoes the rollback. It is only available as `sudo edge rollback` on the server: the previous binary may predate security fixes, so the web UI can request upgrades to newer releases but never a rollback or downgrade. Configuration and certificates aren't touched by either command; they live in `/etc/edge` and `/var/lib/edge`.
 
 From the UI, the System screen offers the same operations through the root helper unit.
 

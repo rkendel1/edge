@@ -73,10 +73,43 @@ pub struct ResolverClient {
 
 impl ResolverClient {
     pub fn new(cfg: &ResolverConfig) -> ResolverClient {
+        let connect = Duration::from_secs(cfg.timeout_secs.min(10));
+        let http = match Self::private_roots(cfg) {
+            Some(Ok(roots)) => crate::proxy::build_client_with_roots(connect, roots),
+            // An unreadable ca_file must not silently fall back to other trust: trust nothing,
+            // so every call fails with a TLS error (and `doctor` names the file).
+            Some(Err(_)) => {
+                crate::proxy::build_client_with_roots(connect, rustls::RootCertStore::empty())
+            }
+            None => crate::proxy::build_client(connect),
+        };
         ResolverClient {
             cfg: cfg.clone(),
-            http: crate::proxy::build_client(Duration::from_secs(cfg.timeout_secs.min(10))),
+            http,
         }
+    }
+
+    /// Roots from `ca_file`, if configured.
+    pub fn private_roots(cfg: &ResolverConfig) -> Option<Result<rustls::RootCertStore, String>> {
+        if cfg.ca_file.is_empty() {
+            return None;
+        }
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let load = || -> Result<rustls::RootCertStore, String> {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_file_iter(&cfg.ca_file)
+                .map_err(|e| format!("ca_file {}: {e}", cfg.ca_file))?
+            {
+                roots
+                    .add(c.map_err(|e| format!("ca_file {}: {e}", cfg.ca_file))?)
+                    .map_err(|e| format!("ca_file {}: {e}", cfg.ca_file))?;
+            }
+            if roots.is_empty() {
+                return Err(format!("ca_file {} contains no certificates", cfg.ca_file));
+            }
+            Ok(roots)
+        };
+        Some(load())
     }
 
     pub fn config(&self) -> &ResolverConfig {
@@ -155,7 +188,11 @@ impl ResolverClient {
             .map_err(|e| {
                 ResolverError::local(
                     "UNAVAILABLE",
-                    format!("cannot reach Resolver at {}: {e}", self.cfg.url),
+                    format!(
+                        "cannot reach Resolver at {}: {}",
+                        self.cfg.url,
+                        crate::proxy::error_chain(&e)
+                    ),
                 )
             })?;
         let status = resp.status();
@@ -211,7 +248,11 @@ impl ResolverClient {
         .map_err(|e| {
             ResolverError::local(
                 "UNAVAILABLE",
-                format!("cannot reach Resolver at {}: {e}", self.cfg.url),
+                format!(
+                    "cannot reach Resolver at {}: {}",
+                    self.cfg.url,
+                    crate::proxy::error_chain(&e)
+                ),
             )
         })?;
         let ok = resp.status().is_success();

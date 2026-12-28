@@ -71,22 +71,26 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::other("path has no file name"))?;
+    // Unpredictable name, created exclusively and never through a symlink: a planted
+    // `.name.tmp-*` link cannot redirect the write.
     let tmp = dir.join(format!(
-        ".{}.tmp-{}",
+        ".{}.tmp-{}-{}",
         file_name.to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        random_suffix()
     ));
     {
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
         f.write_all(data)?;
+        give_to_dir_owner(&f, dir);
         f.sync_all()?;
     }
-    match_dir_owner(&tmp, dir);
+    // rename(2) replaces a symlink at `path` rather than following it.
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -97,16 +101,24 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn random_suffix() -> String {
+    use aws_lc_rs::rand::SecureRandom;
+    let mut b = [0u8; 8];
+    let _ = aws_lc_rs::rand::SystemRandom::new().fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// When running as root (CLI under sudo), give files we create the owner of the
 /// directory they live in, so the unprivileged service user can still update them.
-pub fn match_dir_owner(file: &Path, dir: &Path) {
+pub fn give_to_dir_owner(f: &File, dir: &Path) {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         return;
     }
+    // fchown on the open descriptor: never follows a path an unprivileged user could swap.
     if let Ok(m) = fs::metadata(dir) {
-        let _ = std::os::unix::fs::chown(file, Some(m.uid()), Some(m.gid()));
+        let _ = std::os::unix::fs::fchown(f, Some(m.uid()), Some(m.gid()));
     }
 }
 
@@ -114,15 +126,14 @@ pub fn match_dir_owner(file: &Path, dir: &Path) {
 pub fn append_line(path: &Path, line: &str, mode: u32) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
-    let existed = path.exists();
+    // O_NOFOLLOW: a symlink (even a dangling one) at `path` is refused, never followed.
     let mut f = OpenOptions::new()
         .append(true)
         .create(true)
         .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    if !existed {
-        match_dir_owner(path, dir);
-    }
+    give_to_dir_owner(&f, dir);
     f.write_all(format!("{line}\n").as_bytes())?;
     f.sync_data()
 }
@@ -143,9 +154,10 @@ impl FileLock {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
         if let Some(dir) = path.parent() {
-            match_dir_owner(path, dir);
+            give_to_dir_owner(&file, dir);
         }
         // SAFETY: flock on a valid, owned fd.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
@@ -203,6 +215,76 @@ mod tests {
             fs::read_dir(&dir).unwrap().count(),
             1,
             "no temp files left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Owner (uid, gid) of `dir`, if it exists.
+pub fn owner_of(dir: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(dir).ok().map(|m| (m.uid(), m.gid()))
+}
+
+/// Primary group of `uid` from the passwd database.
+pub fn primary_gid(uid: u32) -> Option<u32> {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16384];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: getpwuid_r with valid buffers; result checked.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+    (rc == 0 && !out.is_null()).then_some(pw.pw_gid)
+}
+
+/// Irreversibly switch this process to `uid`/`gid` (supplementary groups cleared).
+pub fn drop_privileges(uid: u32, gid: u32) -> io::Result<()> {
+    // SAFETY: plain libc identity calls; results checked below.
+    unsafe {
+        if libc::setgroups(0, std::ptr::null()) != 0
+            || libc::setgid(gid) != 0
+            || libc::setuid(uid) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::getuid() != uid || libc::geteuid() != uid || libc::setuid(0) == 0 {
+            return Err(io::Error::other("privilege drop did not take effect"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn writes_never_follow_planted_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "edge-nofollow-{}-{}",
+            std::process::id(),
+            unix_now_millis()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, "original").unwrap();
+        // append_line refuses a symlink at the target (also a dangling one).
+        std::os::unix::fs::symlink(&victim, dir.join("audit.jsonl")).unwrap();
+        assert!(append_line(&dir.join("audit.jsonl"), "x", 0o600).is_err());
+        std::os::unix::fs::symlink(dir.join("nonexistent"), dir.join("dangling")).unwrap();
+        assert!(append_line(&dir.join("dangling"), "x", 0o600).is_err());
+        assert!(!dir.join("nonexistent").exists());
+        // FileLock refuses a symlinked lock file.
+        std::os::unix::fs::symlink(&victim, dir.join("cfg.lock")).unwrap();
+        assert!(FileLock::acquire(&dir.join("cfg.lock")).is_err());
+        // atomic_write replaces a symlink at the destination instead of writing through it.
+        std::os::unix::fs::symlink(&victim, dir.join("state.json")).unwrap();
+        atomic_write(&dir.join("state.json"), b"new", 0o600).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+        assert!(
+            !fs::symlink_metadata(dir.join("state.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
         fs::remove_dir_all(dir).unwrap();
     }

@@ -66,11 +66,13 @@ That's why a route added in the UI shows up in `edge route list` straight away, 
 
 ## Upgrades from the UI
 
-The server runs as an unprivileged, sandboxed user and can't replace its own binary. `edge install` adds a root-run systemd path unit (`edge-upgrade.path` and `edge-upgrade.service`). When you click Upgrade or Roll back:
+The server runs as an unprivileged, sandboxed user and can't replace its own binary. `edge install` adds a root-run systemd path unit (`edge-upgrade.path` and `edge-upgrade.service`). When you click Upgrade:
 
 1. The UI writes a request file to the state directory.
-2. systemd runs `edge upgrade --from-request …` as root, with the same checksum verification, self-check, and automatic rollback as `sudo edge upgrade`.
+2. systemd runs `edge upgrade --from-request …` as root. The helper treats the request as untrusted: it reads only a small regular file (never through a link), accepts only an upgrade to a strictly formatted version that is newer than the installed one, never reads the config file, and downloads only from the official releases (or `EDGE_RELEASE_URL` in root's service environment). Then it applies the same checksum verification, self-check and automatic rollback as `sudo edge upgrade`.
 3. The result appears on the System screen.
+
+Rolling back to the previous binary is not offered in the UI: that binary may predate security fixes. Use `sudo edge rollback` on the server.
 
 Without systemd, or without the helper, the buttons are disabled and the screen shows the CLI command instead.
 
@@ -78,4 +80,4 @@ Without systemd, or without the helper, the buttons are disabled and the screen 
 
 ## Security model
 
-See [security.md](security.md#management-interface) and [ADR-0002](adr/0002-management-api-and-ui.md).
+See [SECURITY.md](SECURITY.md#management-interface) and [ADR-0002](adr/0002-management-api-and-ui.md).

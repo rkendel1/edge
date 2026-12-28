@@ -303,3 +303,21 @@ fn version_and_help() {
     let o = Command::new(BIN).arg("frobnicate").output().unwrap();
     assert!(!o.status.success());
 }
+
+/// Harness self-test: a port taken between choosing it and edge binding it is retried on fresh
+/// ports (a CI flake seen on GitHub runners), instead of failing an unrelated test.
+#[test]
+fn harness_recovers_when_a_chosen_port_is_taken_before_edge_binds() {
+    let mut edge = Edge::configure(temp_dir("harness-port"), "", "");
+    let thief = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = thief.local_addr().unwrap().port();
+    edge.http_port = taken;
+    edge.write_config("", "");
+    let edge = edge.spawn();
+    assert_ne!(edge.http_port, taken, "moved to a fresh port");
+    assert!(
+        edge.logs()
+            .contains(&format!("cannot listen on port {taken}"))
+    );
+    assert!(edge.cli(&["status"]).status.success());
+}

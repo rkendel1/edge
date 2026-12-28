@@ -421,7 +421,7 @@ screens.system = async () => {
             catch (e) { upd.replaceChildren(errorBox(e)); }
           } }, "Check for updates"),
           h("button", { disabled: !s.upgrade_helper, onclick: (ev) => { if (confirm("Upgrade edge to the latest release? The binary is verified first and rolled back automatically if the new version fails to start.")) act(ev.target, () => api("POST", "/api/system/upgrade", {}), (r) => r.message).then(() => setTimeout(draw, 3000)); } }, "Upgrade"),
-          h("button", { disabled: !s.upgrade_helper || !s.previous_binary, onclick: (ev) => { if (confirm("Roll back to the previous edge binary?")) act(ev.target, () => api("POST", "/api/system/rollback"), (r) => r.message).then(() => setTimeout(draw, 3000)); } }, "Roll back")),
+          s.previous_binary ? h("span", { class: "muted small" }, " Roll back from a shell: sudo edge rollback") : null),
         upd,
         !s.upgrade_helper ? h("p", { class: "muted small" }, "In-UI upgrades need the systemd helper installed by `edge install`. From a shell: sudo edge upgrade · sudo edge rollback") : null));
   };

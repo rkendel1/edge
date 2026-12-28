@@ -62,7 +62,7 @@ upstreams = ["http://127.0.0.1:9000"]
 | `upstream_timeout_secs` | 60 | Maximum wait for upstream response headers (then 504). Bodies stream with no limit. |
 | `shutdown_timeout_secs` | 30 | On SIGTERM, how long in-flight requests get to finish. |
 | `health_interval_secs` | 10 | Active health-check interval. |
-| `release_url` | GitHub releases | Base URL used by `edge upgrade` and the UI update check. |
+| `release_url` | — | **Ignored since 0.2** (kept so 0.1 configs load; `edge doctor` warns). Upgrades run as root and must not trust this file, which the service user and the UI can edit. For a release mirror, set `EDGE_RELEASE_URL` in the root-owned service environment: `sudo systemctl edit edge-upgrade.service`, then `[Service]` / `Environment=EDGE_RELEASE_URL=https://mirror.example.com/edge/releases`. |
 | `log_level` | `info` | `debug`, `info`, `warn` or `error`. |
 | `max_connections` | 10000 | Maximum simultaneous client connections (0 = unlimited). Extra connections are closed immediately and a warning is logged. |
 | `ui_listen` | `127.0.0.1:9180` | Management UI listener. Must be a loopback address. Empty disables the UI. |

@@ -53,6 +53,10 @@ pub struct ResolverConfig {
     pub vars_prefix: String,
     #[serde(default = "default_resolver_timeout")]
     pub timeout_secs: u64,
+    /// Optional PEM file of CA certificates to trust *instead of* the public (Mozilla) roots,
+    /// for a Resolver whose certificate comes from a private CA. Verification is never disabled.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca_file: String,
 }
 
 fn default_environments() -> Vec<String> {
@@ -117,7 +121,9 @@ pub struct ServerConfig {
     pub upstream_timeout_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub health_interval_secs: u64,
-    /// Base URL for release downloads used by `edge upgrade`.
+    /// Ignored (kept so configs from 0.1 still load): release downloads are configured with
+    /// EDGE_RELEASE_URL in the root-controlled service environment, because upgrades run as root
+    /// and this file is writable by the edge user. `edge doctor` warns when it is set.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub release_url: String,
     /// Minimum log level: debug, info, warn, error.
@@ -478,13 +484,8 @@ impl Config {
             }
         }
         if let Some(r) = &self.resolver {
-            if !(r.url.starts_with("https://") || r.url.starts_with("http://"))
-                || r.url.contains(char::is_whitespace)
-            {
-                errs.push(format!(
-                    "resolver: url must be an http(s) origin (got {:?})",
-                    r.url
-                ));
+            if let Err(e) = check_resolver_url(&r.url) {
+                errs.push(e);
             }
             if r.api_key_file.is_empty() {
                 errs.push(
@@ -507,6 +508,9 @@ impl Config {
                     r.vars_prefix
                 ));
             }
+            if !r.ca_file.is_empty() && !r.url.starts_with("https://") {
+                errs.push("resolver: ca_file only applies to an https:// url".into());
+            }
             if r.timeout_secs == 0 || r.timeout_secs > 120 {
                 errs.push("resolver: timeout_secs must be between 1 and 120".into());
             }
@@ -521,16 +525,23 @@ impl Config {
             Err(e) => e,
         };
         for r in &self.routes {
-            if r.tls == TlsMode::Manual && !r.cert_file.is_empty() {
-                if let Err(e) =
+            if r.tls == TlsMode::Manual
+                && !r.cert_file.is_empty()
+                && let Err(e) =
                     crate::certs::load_pem_pair(Path::new(&r.cert_file), Path::new(&r.key_file))
-                {
-                    errs.push(format!("route {:?}: {e}", r.name));
-                }
+            {
+                errs.push(format!("route {:?}: {e}", r.name));
             }
             if r.is_static() && !Path::new(&r.root).is_dir() {
                 errs.push(format!(
                     "route {:?}: root {:?} is not a directory",
+                    r.name, r.root
+                ));
+            } else if r.is_static()
+                && let Some(why) = self.sensitive_static_root(Path::new(&r.root))
+            {
+                errs.push(format!(
+                    "route {:?}: refusing to serve {:?}: {why}",
                     r.name, r.root
                 ));
             }
@@ -542,6 +553,176 @@ impl Config {
             ));
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+}
+
+impl Config {
+    /// Why a static root must not be served, if it would expose Edge's own secrets or system
+    /// files (security review H2: a UI admin must not be able to read the edge user's files).
+    pub fn sensitive_static_root(&self, root: &Path) -> Option<String> {
+        let root = canon(root);
+        if root == Path::new("/") {
+            return Some("the filesystem root".into());
+        }
+        // Whole trees that are never web content, and parents whose subdirectories may be.
+        for sys in ["/etc", "/root", "/proc", "/sys", "/dev", "/boot"] {
+            if root.starts_with(sys) {
+                return Some(format!("{sys} is a system directory"));
+            }
+        }
+        for parent in [
+            "/var", "/var/lib", "/var/log", "/run", "/home", "/usr", "/tmp",
+        ] {
+            if root == Path::new(parent) {
+                return Some(format!(
+                    "{parent} is a system directory (serve a subdirectory)"
+                ));
+            }
+        }
+        for s in self
+            .secret_paths()
+            .iter()
+            .chain(known_secret_paths().iter())
+        {
+            if s.starts_with(&root) || root.starts_with(s) {
+                return Some(format!(
+                    "it overlaps {} (Edge's keys or state)",
+                    s.display()
+                ));
+            }
+        }
+        None
+    }
+
+    /// Paths holding Edge's own secrets or state (canonicalized). Every path seen is also
+    /// remembered for the life of the process, so removing a manual-TLS route and then serving
+    /// its key directory in a second step is still refused.
+    pub fn secret_paths(&self) -> Vec<PathBuf> {
+        let mut v = vec![canon(&self.state_dir())];
+        if let Some(r) = &self.resolver {
+            v.push(canon(Path::new(&r.api_key_file)));
+            if !r.ca_file.is_empty() {
+                v.push(canon(Path::new(&r.ca_file)));
+            }
+        }
+        for r in self
+            .routes
+            .iter()
+            .filter(|r| r.tls == TlsMode::Manual && !r.key_file.is_empty())
+        {
+            v.push(canon(Path::new(&r.key_file)));
+        }
+        if let Ok(mut known) = KNOWN_SECRETS.lock() {
+            known.extend(v.iter().cloned());
+        }
+        v
+    }
+}
+
+/// Read a config file that someone else may control, the way a more privileged caller must:
+/// one open without following a final symlink, ownership taken from that same descriptor (no
+/// check-then-use race), a small regular file, and errors that never quote the content (a
+/// parse error of a file swapped for /etc/shadow would print its first line).
+pub fn read_untrusted(path: &Path) -> Result<(Config, u32), String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let generic = || {
+        format!(
+            "{} is not a readable edge config (it must be a regular file, not a link); check it with: sudo -u edge edge --config {} validate",
+            path.display(),
+            path.display()
+        )
+    };
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| generic())?;
+    let m = f.metadata().map_err(|_| generic())?;
+    if !m.is_file() || m.len() > 1 << 20 {
+        return Err(generic());
+    }
+    let mut text = String::new();
+    f.take(1 << 20)
+        .read_to_string(&mut text)
+        .map_err(|_| generic())?;
+    let cfg = Config::parse(&text).map_err(|_| generic())?;
+    Ok((cfg, m.uid()))
+}
+
+impl ResolverConfig {
+    /// A Resolver pinned by the caller of `edge vars exec`: nothing taken from Edge's config.
+    pub fn pinned(url: &str, ca_file: &str, env: &str, vars_prefix: &str) -> ResolverConfig {
+        ResolverConfig {
+            url: url.into(),
+            api_key_file: String::new(),
+            environments: vec![env.into()],
+            vars_prefix: vars_prefix.into(),
+            timeout_secs: default_resolver_timeout(),
+            ca_file: ca_file.into(),
+        }
+    }
+}
+
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+static KNOWN_SECRETS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn known_secret_paths() -> Vec<PathBuf> {
+    KNOWN_SECRETS
+        .lock()
+        .map(|k| k.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Remember the secret paths of every archived config version (called at server start).
+pub fn remember_history_secrets(store: &ConfigStore) {
+    for h in store.history() {
+        if let Ok(c) = std::fs::read_to_string(&h.path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| Config::parse(&t))
+        {
+            c.secret_paths();
+        }
+    }
+}
+
+/// A Resolver URL must be https, or plain http to a loopback address. Parsed, not prefix-matched:
+/// `http://127.0.0.1@evil.example` is a request to evil.example.
+pub fn check_resolver_url(url: &str) -> Result<(), String> {
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|_| format!("resolver: url {url:?} is not a valid URL"))?;
+    let auth = uri
+        .authority()
+        .ok_or_else(|| format!("resolver: url {url:?} has no host"))?;
+    if auth.as_str().contains('@') {
+        return Err(format!(
+            "resolver: url {url:?} must not contain user information"
+        ));
+    }
+    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") => {
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if loopback {
+                Ok(())
+            } else {
+                Err(format!(
+                    "resolver: url {url:?} must use https:// (plain http is only allowed to a loopback address: keys and secret material would travel in cleartext)"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "resolver: url must be an http(s) origin (got {url:?})"
+        )),
     }
 }
 
@@ -792,7 +973,12 @@ impl ConfigStore {
 
     /// Restore a history entry (default: most recent). The current config is archived first,
     /// so a rollback can itself be rolled back.
-    pub fn rollback(&self, id: Option<&str>) -> Result<HistoryEntry, String> {
+    /// Rollback with an extra check of (current, candidate) before anything is written.
+    pub fn rollback_checked(
+        &self,
+        id: Option<&str>,
+        check: impl FnOnce(&Config, &Config) -> Result<(), String>,
+    ) -> Result<HistoryEntry, String> {
         let _lock = util::FileLock::acquire(&self.lock_path())
             .map_err(|e| format!("cannot lock config: {e}"))?;
         let hist = self.history();
@@ -816,6 +1002,8 @@ impl ConfigStore {
                 errs.join("\n  - ")
             )
         })?;
+        let current = self.load()?;
+        check(&current, &cfg)?;
         self.save_locked(&cfg)?;
         Ok(entry)
     }
@@ -954,7 +1142,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.load().unwrap().routes.len(), 2);
         assert_eq!(store.history().len(), 1);
-        let restored = store.rollback(None).unwrap();
+        let restored = store.rollback_checked(None, |_, _| Ok(())).unwrap();
         assert!(restored.id.parse::<u128>().is_ok());
         let c = store.load().unwrap();
         assert_eq!(c.routes.len(), 1);

@@ -24,8 +24,13 @@ jobs:
           node-version: 22
       - name: Install @appport/resolver (real Resolver for the Variables tests)
         run: npm install -g @appport/resolver@0.4.3
+      - name: Dependency audit (RustSec)
+        run: cargo install cargo-audit --locked && cargo audit
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Root hardening tests (run as root, must not skip)
+        # Separate target dir: root's build files must not end up in the user's target/.
+        run: sudo env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_TARGET_DIR=$RUNNER_TEMP/target-root" EDGE_REQUIRE_ROOT=1 cargo test --locked --test root_hardening
       - name: Tests (ACME tests must not skip)
         run: cargo test --locked
         env:
@@ -43,6 +48,10 @@ jobs:
       - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
       - name: Browser smoke test of the management UI
         run: node scripts/ui-smoke.mjs target/debug/edge ui-screenshots
+      - name: Install @appport/resolver (configured-state Variables UI)
+        run: npm install -g @appport/resolver@0.4.3
+      - name: Browser test of the Variables screens against a real Resolver
+        run: RESOLVER_BIN="$(command -v resolver)" node scripts/ui-vars-smoke.mjs target/debug/edge ui-screenshots
       - uses: actions/upload-artifact@v4
         if: always()
         with:
