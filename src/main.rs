@@ -10,9 +10,11 @@ mod log;
 mod manage;
 mod ops;
 mod proxy;
+mod resolver;
 mod server;
 mod ui;
 mod util;
+mod vars;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

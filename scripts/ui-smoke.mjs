@@ -119,6 +119,11 @@ try {
   assert(!certText.includes("PRIVATE KEY"), "no key material");
   await shot("08-certificates-failure");
 
+  step = "variables screen without Resolver";
+  await page.click("nav a[data-screen=vars]");
+  await page.waitForSelector("text=Resolver integration is not configured");
+  assert((await page.textContent("main")).includes("Edge works fully without it"), "explains independence");
+
   step = "logs with filter";
   await page.click("nav a[data-screen=logs]");
   await page.waitForSelector(".log div");

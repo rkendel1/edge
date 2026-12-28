@@ -30,8 +30,58 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 pub struct Config {
     #[serde(default, skip_serializing_if = "is_default")]
     pub server: ServerConfig,
+    /// Optional integration with @appport/resolver (ADR-0003). Absent = not used at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver: Option<ResolverConfig>,
     #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
+}
+
+/// Connection to an @appport/resolver instance used by the Variables feature.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ResolverConfig {
+    /// Resolver origin, e.g. "https://resolver.internal:4300".
+    pub url: String,
+    /// File holding Edge's Resolver API key (readable only by the edge user). Never the key itself.
+    pub api_key_file: String,
+    /// Environments shown side by side; each is a reference namespace (ref://<env>/...).
+    #[serde(default = "default_environments")]
+    pub environments: Vec<String>,
+    /// Mappings live at ref://<env>/<vars_prefix>/<application>.
+    #[serde(default = "default_vars_prefix")]
+    pub vars_prefix: String,
+    #[serde(default = "default_resolver_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_environments() -> Vec<String> {
+    vec!["dev".into(), "staging".into(), "prod".into()]
+}
+fn default_vars_prefix() -> String {
+    "vars".into()
+}
+fn default_resolver_timeout() -> u64 {
+    10
+}
+
+/// A Resolver reference path segment: lowercase letters, digits, '.', '_', '-' (no leading/trailing punctuation).
+pub fn valid_ref_segment(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(c))
+}
+
+/// `ref://<namespace>/<name>[/...]` with valid segments, at most 256 characters.
+pub fn valid_ref(r: &str) -> bool {
+    r.len() <= 256
+        && r.strip_prefix("ref://").is_some_and(|rest| {
+            rest.split('/').count() >= 2 && rest.split('/').all(valid_ref_segment)
+        })
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -425,6 +475,40 @@ impl Config {
                 if tls_hosts.contains(d.as_str()) {
                     errs.push(format!("route {:?}: {d} is HTTPS in another route; mixing tls modes for one host is not supported", r.name));
                 }
+            }
+        }
+        if let Some(r) = &self.resolver {
+            if !(r.url.starts_with("https://") || r.url.starts_with("http://"))
+                || r.url.contains(char::is_whitespace)
+            {
+                errs.push(format!(
+                    "resolver: url must be an http(s) origin (got {:?})",
+                    r.url
+                ));
+            }
+            if r.api_key_file.is_empty() {
+                errs.push(
+                    "resolver: api_key_file must name a file holding Edge's Resolver API key"
+                        .into(),
+                );
+            }
+            if r.environments.is_empty() {
+                errs.push("resolver: environments must list at least one environment".into());
+            }
+            let mut seen = HashSet::new();
+            for e in &r.environments {
+                if !valid_ref_segment(e) || !seen.insert(e) {
+                    errs.push(format!("resolver: environment {e:?} must be a unique lowercase reference segment (a-z, 0-9, '.', '_', '-')"));
+                }
+            }
+            if !valid_ref_segment(&r.vars_prefix) {
+                errs.push(format!(
+                    "resolver: vars_prefix {:?} is not a valid reference segment",
+                    r.vars_prefix
+                ));
+            }
+            if r.timeout_secs == 0 || r.timeout_secs > 120 {
+                errs.push("resolver: timeout_secs must be between 1 and 120".into());
             }
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }

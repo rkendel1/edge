@@ -457,7 +457,7 @@ mod tests {
                 state_dir: dir.join("state").display().to_string(),
                 ..Default::default()
             },
-            routes: vec![],
+            ..Default::default()
         })
         .unwrap();
         (s, dir)

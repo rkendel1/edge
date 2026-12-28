@@ -19,12 +19,18 @@ jobs:
         run: |
           go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
           go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install @appport/resolver (real Resolver for the Variables tests)
+        run: npm install -g @appport/resolver@0.4.3
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests (ACME tests must not skip)
         run: cargo test --locked
         env:
           EDGE_REQUIRE_PEBBLE: "1"
+          EDGE_REQUIRE_RESOLVER: "1"
   ui:
     runs-on: ubuntu-latest
     steps:

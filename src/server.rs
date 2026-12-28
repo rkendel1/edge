@@ -83,6 +83,8 @@ pub struct Runtime {
     pub routes: Vec<CompiledRoute>,
     pub generation: u64,
     pub loaded_at: u64,
+    /// Present only when [resolver] is configured (ADR-0003). Building it makes no network calls.
+    pub resolver: Option<Arc<crate::resolver::ResolverClient>>,
 }
 
 impl Runtime {
@@ -123,11 +125,16 @@ impl Runtime {
                 }
             })
             .collect();
+        let resolver = config
+            .resolver
+            .as_ref()
+            .map(|r| Arc::new(crate::resolver::ResolverClient::new(r)));
         Runtime {
             config,
             routes,
             generation,
             loaded_at: crate::util::unix_now(),
+            resolver,
         }
     }
 
