@@ -1,0 +1,23 @@
+mod acme;
+mod admin;
+mod api;
+mod certs;
+mod cli;
+mod config;
+mod files;
+mod http_util;
+mod log;
+mod manage;
+mod ops;
+mod proxy;
+mod server;
+mod ui;
+mod util;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = cli::main(args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}

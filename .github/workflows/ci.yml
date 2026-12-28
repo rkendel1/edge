@@ -1,0 +1,69 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Install Pebble (ACME test CA)
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.3
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests (ACME tests must not skip)
+        run: cargo test --locked
+        env:
+          EDGE_REQUIRE_PEBBLE: "1"
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --locked
+      - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
+      - name: Browser smoke test of the management UI
+        run: node scripts/ui-smoke.mjs target/debug/edge ui-screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-screenshots
+          path: ui-screenshots/
+  cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - run: pip install ziglang && cargo install --locked cargo-zigbuild
+      - run: scripts/release.sh dist/out
+      - name: Static binaries run
+        run: |
+          file dist/out/edge-x86_64-linux dist/out/edge-aarch64-linux
+          dist/out/edge-x86_64-linux version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edge-linux
+          path: dist/out/
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --release
+      - run: cargo test --locked --bin edge
+      - run: target/release/edge version

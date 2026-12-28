@@ -1,0 +1,917 @@
+//! Configuration model, validation, and the durable config store.
+//!
+//! The config file (default `/etc/edge/edge.toml`) is the single authoritative
+//! source of routing intent. The daemon only reads it; the CLI edits it under a
+//! file lock, validating before every write and keeping a history of previous
+//! versions so any change can be rolled back.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use crate::util;
+
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/edge/edge.toml";
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/edge";
+pub const DEFAULT_UI_LISTEN: &str = "127.0.0.1:9180";
+pub const LETS_ENCRYPT_PRODUCTION: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+const HISTORY_KEEP: usize = 50;
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub server: ServerConfig,
+    #[serde(default, rename = "route", skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    /// Plain HTTP port (ACME HTTP-01 challenges, redirects, non-TLS routes).
+    pub http_port: u16,
+    /// HTTPS port.
+    pub https_port: u16,
+    /// Address to bind. Empty = all interfaces (IPv6 dual-stack, falling back to IPv4).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub bind: String,
+    /// Directory for certificates, ACME account, and the admin socket.
+    pub state_dir: String,
+    /// Optional contact email for the ACME account.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub acme_email: String,
+    /// ACME directory URL. Defaults to Let's Encrypt production.
+    pub acme_directory: String,
+    /// Extra PEM root certificate trusted for the ACME server (test CAs such as Pebble).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub acme_ca_root: String,
+    /// "auto" (HTTP-01, then TLS-ALPN-01 on retry), "http-01", or "tls-alpn-01".
+    pub acme_challenge: String,
+    /// Renew certificates this many days before expiry.
+    pub renew_before_days: u32,
+    /// How often the certificate manager checks for work, in seconds.
+    pub cert_check_interval_secs: u64,
+    /// Log every request.
+    pub access_log: bool,
+    pub connect_timeout_secs: u64,
+    /// Max time to wait for upstream response headers.
+    pub upstream_timeout_secs: u64,
+    pub shutdown_timeout_secs: u64,
+    pub health_interval_secs: u64,
+    /// Base URL for release downloads used by `edge upgrade`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub release_url: String,
+    /// Minimum log level: debug, info, warn, error.
+    pub log_level: String,
+    /// Maximum simultaneous client connections (0 = unlimited). Restart to change.
+    pub max_connections: u32,
+    /// Management UI listener; must be a loopback address. Empty disables the UI.
+    pub ui_listen: String,
+    /// Optional host name serving the management UI over HTTPS (remote access; needs a UI password).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ui_domain: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            http_port: 80,
+            https_port: 443,
+            bind: String::new(),
+            state_dir: DEFAULT_STATE_DIR.into(),
+            acme_email: String::new(),
+            acme_directory: LETS_ENCRYPT_PRODUCTION.into(),
+            acme_ca_root: String::new(),
+            acme_challenge: "auto".into(),
+            renew_before_days: 30,
+            cert_check_interval_secs: 3600,
+            access_log: false,
+            connect_timeout_secs: 10,
+            upstream_timeout_secs: 60,
+            shutdown_timeout_secs: 30,
+            health_interval_secs: 10,
+            release_url: String::new(),
+            log_level: "info".into(),
+            max_connections: 10_000,
+            ui_listen: DEFAULT_UI_LISTEN.into(),
+            ui_domain: String::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsMode {
+    /// Obtain and renew certificates automatically via ACME.
+    #[default]
+    Auto,
+    /// Use certificate and key files supplied by the operator.
+    Manual,
+    /// Plain HTTP only.
+    Off,
+}
+
+impl fmt::Display for TlsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TlsMode::Auto => "auto",
+            TlsMode::Manual => "manual",
+            TlsMode::Off => "off",
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub name: String,
+    /// Host names this route answers. Empty = any host (plain HTTP only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// Path prefix. Default "/".
+    #[serde(default = "default_path", skip_serializing_if = "is_root_path")]
+    pub path: String,
+    /// Remove the path prefix before proxying / file lookup.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub strip_path: bool,
+    /// Reverse proxy targets, e.g. "http://127.0.0.1:3000".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<String>,
+    /// Upstream health check path. If unset, a TCP connect check is used.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub health_path: String,
+    /// Static file root (mutually exclusive with upstreams).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root: String,
+    /// Serve index.html for unknown paths (single-page apps).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub spa: bool,
+    /// Show directory listings when no index.html exists.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub browse: bool,
+    /// Cache-Control header for static responses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cache_control: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub tls: TlsMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cert_file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_file: String,
+    /// A disabled route stays in the file but is not served.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub disabled: bool,
+    /// Headers set on requests sent upstream.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, String>,
+    /// Headers set on responses sent to clients.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_headers: BTreeMap<String, String>,
+}
+
+fn default_path() -> String {
+    "/".into()
+}
+fn is_root_path(p: &String) -> bool {
+    p == "/"
+}
+
+impl Route {
+    pub fn is_static(&self) -> bool {
+        !self.root.is_empty()
+    }
+    pub fn target_display(&self) -> String {
+        if self.is_static() {
+            format!("files:{}", self.root)
+        } else {
+            self.upstreams.join(", ")
+        }
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, String> {
+        toml::from_str(text).map_err(|e| format!("config parse error: {e}"))
+    }
+
+    pub fn to_toml(&self) -> String {
+        let body = toml::to_string_pretty(self).expect("config serializes");
+        format!(
+            "# edge configuration. Managed by the `edge` CLI; manual edits are allowed.\n\
+             # Validate with `edge validate`, apply with `edge reload`.\n\n{body}"
+        )
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        PathBuf::from(&self.server.state_dir)
+    }
+
+    pub fn admin_socket(&self) -> PathBuf {
+        self.state_dir().join("admin.sock")
+    }
+
+    pub fn route(&self, name: &str) -> Option<&Route> {
+        self.routes.iter().find(|r| r.name == name)
+    }
+
+    /// Domains that need an ACME-managed certificate.
+    pub fn acme_domains(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if !self.server.ui_domain.is_empty() {
+            seen.insert(self.server.ui_domain.clone());
+            out.push(self.server.ui_domain.clone());
+        }
+        for r in &self.routes {
+            if r.tls == TlsMode::Auto && !r.disabled {
+                for d in &r.domains {
+                    if seen.insert(d.clone()) {
+                        out.push(d.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Structural validation (no filesystem access). Returns all problems found.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        let s = &self.server;
+        if s.http_port == 0 || s.https_port == 0 {
+            errs.push("server: ports must be non-zero".into());
+        }
+        if s.http_port == s.https_port {
+            errs.push("server: http_port and https_port must differ".into());
+        }
+        if !s.bind.is_empty() && s.bind.parse::<IpAddr>().is_err() {
+            errs.push(format!("server: bind {:?} is not an IP address", s.bind));
+        }
+        if s.state_dir.is_empty() {
+            errs.push("server: state_dir must be set".into());
+        }
+        if !matches!(
+            s.acme_challenge.as_str(),
+            "auto" | "http-01" | "tls-alpn-01"
+        ) {
+            errs.push(format!(
+                "server: acme_challenge must be auto, http-01 or tls-alpn-01 (got {:?})",
+                s.acme_challenge
+            ));
+        }
+        if !(s.acme_directory.starts_with("https://") || s.acme_directory.starts_with("http://")) {
+            errs.push("server: acme_directory must be a URL".into());
+        }
+        if s.renew_before_days == 0 {
+            errs.push("server: renew_before_days must be at least 1".into());
+        }
+        for (field, v) in [
+            ("connect_timeout_secs", s.connect_timeout_secs),
+            ("upstream_timeout_secs", s.upstream_timeout_secs),
+            ("health_interval_secs", s.health_interval_secs),
+            ("cert_check_interval_secs", s.cert_check_interval_secs),
+        ] {
+            if v == 0 {
+                errs.push(format!("server: {field} must be at least 1"));
+            }
+        }
+
+        if crate::log::Level::parse(&s.log_level).is_none() {
+            errs.push(format!(
+                "server: log_level must be debug, info, warn or error (got {:?})",
+                s.log_level
+            ));
+        }
+        if !s.ui_listen.is_empty() {
+            match s.ui_listen.parse::<std::net::SocketAddr>() {
+                Ok(a) if a.ip().is_loopback() => {
+                    if a.port() == s.http_port || a.port() == s.https_port {
+                        errs.push("server: ui_listen port must differ from http_port and https_port".into());
+                    }
+                }
+                Ok(_) => errs.push(format!(
+                    "server: ui_listen {:?} is not a loopback address. The management UI only listens locally; \
+                     for remote access set ui_domain (HTTPS + password) or use an SSH tunnel",
+                    s.ui_listen
+                )),
+                Err(_) => errs.push(format!("server: ui_listen must look like 127.0.0.1:9180 (got {:?})", s.ui_listen)),
+            }
+        }
+        if !s.ui_domain.is_empty() {
+            if !is_public_name(&s.ui_domain) || !valid_host_pattern(&s.ui_domain) {
+                errs.push(format!("server: ui_domain {:?} must be a public host name (it gets an automatic certificate)", s.ui_domain));
+            }
+            if self.routes.iter().any(|r| r.domains.contains(&s.ui_domain)) {
+                errs.push(format!(
+                    "server: ui_domain {:?} is also used by a route; use a dedicated name",
+                    s.ui_domain
+                ));
+            }
+        }
+        let mut names = HashSet::new();
+        let mut host_paths = HashSet::new();
+        for r in &self.routes {
+            let ctx = format!("route {:?}", r.name);
+            if !valid_name(&r.name) {
+                errs.push(format!(
+                    "{ctx}: name must be 1-63 chars of a-z, 0-9, '-' or '_'"
+                ));
+            }
+            if !names.insert(r.name.clone()) {
+                errs.push(format!("{ctx}: duplicate route name"));
+            }
+            if !r.path.starts_with('/') || r.path.contains("..") || r.path.contains(['?', '#', ' '])
+            {
+                errs.push(format!(
+                    "{ctx}: path must start with '/' and contain no '..', '?', '#' or spaces"
+                ));
+            }
+            match (r.upstreams.is_empty(), r.root.is_empty()) {
+                (true, true) => errs.push(format!("{ctx}: needs upstreams or root")),
+                (false, false) => {
+                    errs.push(format!("{ctx}: set either upstreams or root, not both"))
+                }
+                _ => {}
+            }
+            for u in &r.upstreams {
+                if let Err(e) = Upstream::parse(u) {
+                    errs.push(format!("{ctx}: upstream {u:?}: {e}"));
+                }
+            }
+            if !r.health_path.is_empty() && !r.health_path.starts_with('/') {
+                errs.push(format!("{ctx}: health_path must start with '/'"));
+            }
+            if !r.is_static() && (r.spa || r.browse || !r.cache_control.is_empty()) {
+                errs.push(format!(
+                    "{ctx}: spa, browse and cache_control apply only to static (root) routes"
+                ));
+            }
+            for d in &r.domains {
+                if !valid_host_pattern(d) {
+                    errs.push(format!("{ctx}: invalid domain {d:?} (use lowercase host names like example.com or *.example.com)"));
+                }
+            }
+            match r.tls {
+                TlsMode::Auto => {
+                    if r.domains.is_empty() {
+                        errs.push(format!("{ctx}: automatic HTTPS needs at least one domain (add a domain or set tls = \"off\")"));
+                    }
+                    for d in &r.domains {
+                        if !is_public_name(d) {
+                            errs.push(format!(
+                                "{ctx}: cannot obtain a public certificate for {d:?} (wildcards, IPs and local names need tls = \"manual\" or \"off\")"
+                            ));
+                        }
+                    }
+                }
+                TlsMode::Manual => {
+                    if r.cert_file.is_empty() || r.key_file.is_empty() {
+                        errs.push(format!(
+                            "{ctx}: tls = \"manual\" requires cert_file and key_file"
+                        ));
+                    }
+                    if r.domains.is_empty() {
+                        errs.push(format!(
+                            "{ctx}: tls = \"manual\" requires at least one domain"
+                        ));
+                    }
+                }
+                TlsMode::Off => {}
+            }
+            if r.tls != TlsMode::Manual && (!r.cert_file.is_empty() || !r.key_file.is_empty()) {
+                errs.push(format!(
+                    "{ctx}: cert_file/key_file are only used with tls = \"manual\""
+                ));
+            }
+            for (k, v) in r.request_headers.iter().chain(r.response_headers.iter()) {
+                if http::HeaderName::from_bytes(k.as_bytes()).is_err()
+                    || http::HeaderValue::from_str(v).is_err()
+                {
+                    errs.push(format!("{ctx}: invalid header {k:?}"));
+                }
+            }
+            let hosts: Vec<&str> = if r.domains.is_empty() {
+                vec!["*any*"]
+            } else {
+                r.domains.iter().map(|s| s.as_str()).collect()
+            };
+            for h in hosts {
+                if !host_paths.insert((h.to_string(), r.path.clone())) {
+                    errs.push(format!(
+                        "{ctx}: another route already serves {h} {}",
+                        r.path
+                    ));
+                }
+            }
+        }
+        // A host served with TLS by one route must not be served as plain HTTP by another.
+        let tls_hosts: HashSet<&str> = self
+            .routes
+            .iter()
+            .filter(|r| r.tls != TlsMode::Off)
+            .flat_map(|r| r.domains.iter().map(|s| s.as_str()))
+            .collect();
+        for r in self.routes.iter().filter(|r| r.tls == TlsMode::Off) {
+            for d in &r.domains {
+                if tls_hosts.contains(d.as_str()) {
+                    errs.push(format!("route {:?}: {d} is HTTPS in another route; mixing tls modes for one host is not supported", r.name));
+                }
+            }
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    /// Validation that touches the filesystem: cert/key files and static roots.
+    pub fn validate_deep(&self) -> Result<(), Vec<String>> {
+        let mut errs = match self.validate() {
+            Ok(()) => Vec::new(),
+            Err(e) => e,
+        };
+        for r in &self.routes {
+            if r.tls == TlsMode::Manual && !r.cert_file.is_empty() {
+                if let Err(e) =
+                    crate::certs::load_pem_pair(Path::new(&r.cert_file), Path::new(&r.key_file))
+                {
+                    errs.push(format!("route {:?}: {e}", r.name));
+                }
+            }
+            if r.is_static() && !Path::new(&r.root).is_dir() {
+                errs.push(format!(
+                    "route {:?}: root {:?} is not a directory",
+                    r.name, r.root
+                ));
+            }
+        }
+        if !self.server.acme_ca_root.is_empty() && !Path::new(&self.server.acme_ca_root).is_file() {
+            errs.push(format!(
+                "server: acme_ca_root {:?} not found",
+                self.server.acme_ca_root
+            ));
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+}
+
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn valid_label(l: &str) -> bool {
+    !l.is_empty()
+        && l.len() <= 63
+        && !l.starts_with('-')
+        && !l.ends_with('-')
+        && l.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Lowercase DNS name, optionally with a single leading `*.` wildcard label, or an IP.
+pub fn valid_host_pattern(h: &str) -> bool {
+    if h.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let rest = h.strip_prefix("*.").unwrap_or(h);
+    !rest.is_empty() && rest.len() <= 253 && rest.split('.').all(valid_label)
+}
+
+/// Whether a public CA could plausibly issue a certificate for this name via HTTP-01/TLS-ALPN-01.
+pub fn is_public_name(h: &str) -> bool {
+    if h.starts_with("*.") || h.parse::<IpAddr>().is_ok() || !h.contains('.') {
+        return false;
+    }
+    let tld = h.rsplit('.').next().unwrap_or("");
+    !matches!(
+        tld,
+        "localhost"
+            | "local"
+            | "internal"
+            | "test"
+            | "invalid"
+            | "example"
+            | "lan"
+            | "home"
+            | "arpa"
+    )
+}
+
+/// A parsed upstream address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Upstream {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Upstream {
+    /// Accepts "3000", "host:port", "http://host:port", "https://host[:port]".
+    pub fn parse(s: &str) -> Result<Upstream, String> {
+        let s = s.trim();
+        if let Ok(port) = s.parse::<u16>() {
+            if port == 0 {
+                return Err("port must be non-zero".into());
+            }
+            return Ok(Upstream {
+                tls: false,
+                host: "127.0.0.1".into(),
+                port,
+            });
+        }
+        let (tls, rest) = if let Some(r) = s.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix("http://") {
+            (false, r)
+        } else if s.contains("://") {
+            return Err("only http:// and https:// upstreams are supported".into());
+        } else {
+            (false, s)
+        };
+        let rest = rest.trim_end_matches('/');
+        if rest.contains('/') {
+            return Err("upstreams cannot contain a path".into());
+        }
+        let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+            let (h, after) = v6.split_once(']').ok_or("unterminated IPv6 address")?;
+            let port = match after.strip_prefix(':') {
+                Some(p) => p.parse::<u16>().map_err(|_| "invalid port")?,
+                None if after.is_empty() => {
+                    if tls {
+                        443
+                    } else {
+                        80
+                    }
+                }
+                None => return Err("invalid address".into()),
+            };
+            (format!("[{h}]"), port)
+        } else {
+            match rest.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "invalid port")?),
+                None => (rest.to_string(), if tls { 443 } else { 80 }),
+            }
+        };
+        if host.is_empty() {
+            return Err("missing host".into());
+        }
+        if port == 0 {
+            return Err("port must be non-zero".into());
+        }
+        Ok(Upstream { tls, host, port })
+    }
+
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    pub fn url(&self) -> String {
+        format!(
+            "{}://{}:{}",
+            if self.tls { "https" } else { "http" },
+            self.host,
+            self.port
+        )
+    }
+}
+
+/// Durable, versioned config storage.
+pub struct ConfigStore {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub path: PathBuf,
+    pub saved_at: u64,
+}
+
+impl ConfigStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        ConfigStore { path: path.into() }
+    }
+
+    fn history_dir(&self) -> PathBuf {
+        self.path.parent().unwrap_or(Path::new(".")).join("history")
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        util::path_with_suffix(&self.path, ".lock")
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    /// Load and validate. A missing file yields the default (empty) config.
+    pub fn load(&self) -> Result<Config, String> {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+        };
+        let cfg = Config::parse(&text).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        cfg.validate().map_err(|errs| {
+            format!(
+                "{}: invalid configuration:\n  - {}",
+                self.path.display(),
+                errs.join("\n  - ")
+            )
+        })?;
+        Ok(cfg)
+    }
+
+    /// Validate and durably write `cfg`, archiving the current file into history first.
+    /// Caller must hold the lock (see `update`).
+    fn save_locked(&self, cfg: &Config) -> Result<(), String> {
+        cfg.validate().map_err(|errs| {
+            format!(
+                "refusing to save invalid configuration:\n  - {}",
+                errs.join("\n  - ")
+            )
+        })?;
+        let text = cfg.to_toml();
+        // Round-trip check: what we write must parse back to the same config.
+        let reparsed = Config::parse(&text)?;
+        if &reparsed != cfg {
+            return Err("internal error: configuration did not round-trip; not saving".into());
+        }
+        if let Ok(current) = fs::read(&self.path) {
+            if current == text.as_bytes() {
+                return Ok(());
+            }
+            let hist = self.history_dir();
+            util::ensure_dir(&hist, 0o755)
+                .map_err(|e| format!("cannot create {}: {e}", hist.display()))?;
+            let id = format!("{}", util::unix_now_millis());
+            util::atomic_write(&hist.join(format!("edge.toml.{id}")), &current, 0o644)
+                .map_err(|e| format!("cannot archive previous config: {e}"))?;
+            self.prune_history();
+        }
+        util::atomic_write(&self.path, text.as_bytes(), 0o644)
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+    }
+
+    /// Read-modify-write under an exclusive lock. The closure's changes are validated
+    /// before anything is written; on any error the file is untouched.
+    pub fn update<T>(&self, f: impl FnOnce(&mut Config) -> Result<T, String>) -> Result<T, String> {
+        let _lock = util::FileLock::acquire(&self.lock_path())
+            .map_err(|e| format!("cannot lock config: {e}"))?;
+        let mut cfg = self.load()?;
+        let out = f(&mut cfg)?;
+        self.save_locked(&cfg)?;
+        Ok(out)
+    }
+
+    /// Write a complete config (used by install for the initial file).
+    pub fn write_new(&self, cfg: &Config) -> Result<(), String> {
+        let _lock = util::FileLock::acquire(&self.lock_path())
+            .map_err(|e| format!("cannot lock config: {e}"))?;
+        self.save_locked(cfg)
+    }
+
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        let mut out: Vec<HistoryEntry> = fs::read_dir(self.history_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let id = name.strip_prefix("edge.toml.")?.to_string();
+                let millis: u128 = id.parse().ok()?;
+                Some(HistoryEntry {
+                    id,
+                    path: e.path(),
+                    saved_at: (millis / 1000) as u64,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out
+    }
+
+    fn prune_history(&self) {
+        for old in self.history().into_iter().skip(HISTORY_KEEP) {
+            let _ = fs::remove_file(old.path);
+        }
+    }
+
+    /// Restore a history entry (default: most recent). The current config is archived first,
+    /// so a rollback can itself be rolled back.
+    pub fn rollback(&self, id: Option<&str>) -> Result<HistoryEntry, String> {
+        let _lock = util::FileLock::acquire(&self.lock_path())
+            .map_err(|e| format!("cannot lock config: {e}"))?;
+        let hist = self.history();
+        let entry = match id {
+            Some(id) => hist
+                .into_iter()
+                .find(|h| h.id == id)
+                .ok_or_else(|| format!("no config history entry {id}"))?,
+            None => hist
+                .into_iter()
+                .next()
+                .ok_or("no previous configuration to roll back to")?,
+        };
+        let text = fs::read_to_string(&entry.path)
+            .map_err(|e| format!("cannot read {}: {e}", entry.path.display()))?;
+        let cfg = Config::parse(&text)?;
+        cfg.validate().map_err(|errs| {
+            format!(
+                "history entry {} is invalid:\n  - {}",
+                entry.id,
+                errs.join("\n  - ")
+            )
+        })?;
+        self.save_locked(&cfg)?;
+        Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(name: &str, domains: &[&str], up: &str) -> Route {
+        Route {
+            name: name.into(),
+            domains: domains.iter().map(|s| s.to_string()).collect(),
+            path: "/".into(),
+            upstreams: vec![up.into()],
+            ..Default::default()
+        }
+    }
+
+    fn tmp_store(tag: &str) -> (ConfigStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "edge-cfg-{tag}-{}-{}",
+            std::process::id(),
+            util::unix_now_millis()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        (ConfigStore::new(dir.join("edge.toml")), dir)
+    }
+
+    #[test]
+    fn upstream_parsing() {
+        assert_eq!(
+            Upstream::parse("3000").unwrap().url(),
+            "http://127.0.0.1:3000"
+        );
+        assert_eq!(
+            Upstream::parse("10.0.0.2:8080").unwrap().url(),
+            "http://10.0.0.2:8080"
+        );
+        assert_eq!(
+            Upstream::parse("https://api.internal").unwrap().url(),
+            "https://api.internal:443"
+        );
+        assert_eq!(
+            Upstream::parse("http://[::1]:9000").unwrap().authority(),
+            "[::1]:9000"
+        );
+        assert!(Upstream::parse("0").is_err());
+        assert!(Upstream::parse("ftp://x:1").is_err());
+        assert!(Upstream::parse("http://x:1/path").is_err());
+        assert!(Upstream::parse("http://x:notaport").is_err());
+    }
+
+    #[test]
+    fn minimal_config_roundtrips() {
+        let mut c = Config::default();
+        c.routes
+            .push(route("app", &["example.com"], "http://127.0.0.1:3000"));
+        let text = c.to_toml();
+        assert!(
+            !text.contains("http_port"),
+            "defaults are not written: {text}"
+        );
+        assert_eq!(Config::parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn unknown_fields_rejected() {
+        assert!(Config::parse("[server]\nhttp_prot = 80\n").is_err());
+    }
+
+    #[test]
+    fn validation_catches_problems() {
+        let mut c = Config::default();
+        c.routes.push(route("app", &["example.com"], "3000"));
+        c.routes.push(route("app", &["example.com"], "3001")); // dup name + dup host/path
+        let mut no_target = route("x", &[], "1");
+        no_target.upstreams.clear();
+        c.routes.push(no_target);
+        c.routes.push(route("local", &["localhost"], "3000")); // auto TLS for non-public
+        c.routes.push(route("Bad Name", &[], "3000"));
+        let errs = c.validate().unwrap_err().join("\n");
+        assert!(errs.contains("duplicate route name"), "{errs}");
+        assert!(errs.contains("already serves example.com /"), "{errs}");
+        assert!(errs.contains("needs upstreams or root"), "{errs}");
+        assert!(
+            errs.contains("cannot obtain a public certificate for \"localhost\""),
+            "{errs}"
+        );
+        assert!(errs.contains("name must be"), "{errs}");
+    }
+
+    #[test]
+    fn mixed_tls_for_host_rejected() {
+        let mut c = Config::default();
+        c.routes.push(route("a", &["example.com"], "3000"));
+        let mut b = route("b", &["example.com"], "3001");
+        b.path = "/api".into();
+        b.tls = TlsMode::Off;
+        c.routes.push(b);
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .join("")
+                .contains("mixing tls modes")
+        );
+    }
+
+    #[test]
+    fn public_names() {
+        assert!(is_public_name("example.com"));
+        assert!(is_public_name("a.b.example.co.uk"));
+        assert!(!is_public_name("localhost"));
+        assert!(!is_public_name("app.localhost"));
+        assert!(!is_public_name("*.example.com"));
+        assert!(!is_public_name("10.0.0.1"));
+        assert!(valid_host_pattern("*.example.com"));
+        assert!(!valid_host_pattern("Example.com"));
+        assert!(!valid_host_pattern("exa_mple.com"));
+    }
+
+    #[test]
+    fn store_update_history_and_rollback() {
+        let (store, dir) = tmp_store("hist");
+        store
+            .update(|c| {
+                c.routes.push(route("one", &["one.example.com"], "3000"));
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update(|c| {
+                c.routes.push(route("two", &["two.example.com"], "3001"));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.load().unwrap().routes.len(), 2);
+        assert_eq!(store.history().len(), 1);
+        let restored = store.rollback(None).unwrap();
+        assert!(restored.id.parse::<u128>().is_ok());
+        let c = store.load().unwrap();
+        assert_eq!(c.routes.len(), 1);
+        assert_eq!(c.routes[0].name, "one");
+        // The rollback archived the 2-route version, so it can be undone.
+        assert_eq!(store.history().len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_update_leaves_file_untouched() {
+        let (store, dir) = tmp_store("invalid");
+        store
+            .update(|c| {
+                c.routes.push(route("one", &["one.example.com"], "3000"));
+                Ok(())
+            })
+            .unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let err = store
+            .update(|c| {
+                c.routes.push(route("one", &["x.example.com"], "3000"));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.contains("duplicate route name"));
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+        assert!(store.history().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_file_on_disk_is_reported_not_overwritten() {
+        let (store, dir) = tmp_store("corrupt");
+        fs::write(&store.path, "[[route]]\nname = \n").unwrap();
+        assert!(store.load().is_err());
+        assert!(store.update(|_| Ok(())).is_err());
+        assert_eq!(
+            fs::read_to_string(&store.path).unwrap(),
+            "[[route]]\nname = \n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
