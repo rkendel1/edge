@@ -616,6 +616,14 @@ pub async fn test_access(
     for (name, r) in &entries {
         let Some(r) = r.as_str() else { continue };
         let s = ref_status(c, r, Some(key)).await;
+        if s["status"] == "unauthenticated" {
+            return Err(VarsError {
+                status: 401,
+                error: "Resolver rejected the supplied application key (UNAUTHORIZED)".into(),
+                hint: "Check the key: it may be mistyped, expired or revoked. Nothing was tested."
+                    .into(),
+            });
+        }
         results.push(json!({"name": name, "ref": r, "read": s["status"], "kind": s["kind"], "error": s["error"]}));
     }
     Ok(
