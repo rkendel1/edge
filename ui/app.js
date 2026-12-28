@@ -536,7 +536,8 @@ function varsConnect() {
   const key = h("input", { type: "password", required: true, autocomplete: "off" });
   const envs = h("input", { value: "dev, staging, prod" });
   render(h("h1", {}, "Variables"), h("div", { class: "panel" },
-    h("p", {}, h("strong", {}, "Connect Resolver")),
+    h("p", {}, h("strong", {}, "Resolver integration is not configured.")),
+    h("p", {}, "Edge works fully without it: routing, HTTPS, static sites and management are unaffected. To use Variables, connect a Resolver below."),
     h("p", { class: "muted" }, "Resolver stores your variable values and secrets. Edge uses the admin key once to create its own key (read and write, never reveal), then discards it."),
     h("form", { onsubmit: async (ev) => {
       ev.preventDefault();
