@@ -29,7 +29,7 @@ wait_port() { for _ in $(seq 1 100); do (echo >/dev/tcp/127.0.0.1/"$1") 2>/dev/n
 pass "SHA256SUMS matches $(wc -l < "$ART/SHA256SUMS") artifacts"
 for a in x86_64 aarch64; do
   mkdir -p "$W/tar-$a" && tar -C "$W/tar-$a" -xzf "$ART/edge-$a-linux.tar.gz"
-  inner=$(find "$W/tar-$a" -type f -name edge | head -1)
+  inner="$W/tar-$a/edge-$a-linux"
   cmp -s "$inner" "$ART/edge-$a-linux" || fail "tarball for $a does not contain the released binary"
 done
 pass "tarballs contain the identical binaries"
@@ -56,7 +56,7 @@ for a in x86_64 aarch64; do
 [server]
 http_port = $HP
 https_port = $SP
-listen = "127.0.0.1"
+bind = "127.0.0.1"
 state_dir = "$d/state"
 ui_listen = ""
 
@@ -112,7 +112,8 @@ if [ -n "$OLD" ]; then
   EDGE_RELEASE_URL="http://127.0.0.1:$RP" "$U/edge" --config "$U/edge.toml" upgrade --version "$VER" --no-restart > "$U/up.log" 2>&1 || { cat "$U/up.log"; fail "upgrade $old_ver -> $VER"; }
   "$U/edge" version | grep -q "edge $VER " || fail "after upgrade: $("$U/edge" version)"
   "$U/edge" --config "$U/edge.toml" validate >/dev/null || fail "the $old_ver config does not load in $VER"
-  "$U/edge" --config "$U/edge.toml" doctor --json 2>/dev/null | grep -q '"release_url"' || fail "doctor does not flag the ignored release_url"
+  doc=$("$U/edge" --config "$U/edge.toml" doctor --json 2>/dev/null || true)  # non-zero: no server runs here
+  grep -q '"release_url"' <<<"$doc" || fail "doctor does not flag the ignored release_url"
   "$U/edge" --config "$U/edge.toml" rollback --no-restart > "$U/rb.log" 2>&1 || { cat "$U/rb.log"; fail "rollback"; }
   "$U/edge" version | grep -q "edge $old_ver " || fail "after rollback: $("$U/edge" version)"
   pass "upgrade $old_ver -> $VER via download + checksum, old config loads, rollback restores $old_ver"
