@@ -68,6 +68,9 @@ Operations:
                                          Resolver (optional) and filesystem: PASS/WARN/FAIL + fixes
   preflight [--external] [--json]        Check a deployment before starting (ports, account,
                                          permissions, ACME, UI security, Resolver, backups)
+  backup <dir>                           Back up Edge-owned state (config + history, certificates,
+                                         ACME account, audit, UI password hash) with checksums
+  restore <dir> [--dry-run] [--force]    Verify, then restore a backup (stop edge first)
   status                                 Is the server running? Version, uptime, resources
   health                                 Upstream health per route
   logs [-f] [-n N] [--level L] [--category C] [--route R] [--grep TEXT]
@@ -86,6 +89,8 @@ Config file: --config PATH, else $EDGE_CONFIG, else /etc/edge/edge.toml
 ";
 
 const BOOL_FLAGS: &[&str] = &[
+    "force",
+    "dry-run",
     "strict",
     "external",
     "strip-path",
@@ -765,6 +770,58 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "config" => cmd_config(&args, &store),
         "logs" => cmd_logs(&args, &store),
         "ui" => cmd_ui(&args, &store),
+        "backup" => {
+            args.only(&[])?;
+            let dir = args
+                .pos
+                .get(1)
+                .ok_or("usage: edge backup <new-directory>")?;
+            let m = crate::backup::backup(&store, std::path::Path::new(dir))?;
+            println!(
+                "Backup written to {dir} ({} files, mode 0700/0600, SHA-256 manifest).",
+                m["files"].as_array().map(|a| a.len()).unwrap_or(0)
+            );
+            for x in m["excluded"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  not included: {} -> {}",
+                    x["what"].as_str().unwrap_or(""),
+                    x["how"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        "restore" => {
+            args.only(&["force", "dry-run"])?;
+            let dir = std::path::Path::new(
+                args.pos
+                    .get(1)
+                    .ok_or("usage: edge restore <backup-directory> [--dry-run] [--force]")?,
+            );
+            if args.has("dry-run") {
+                let m = crate::backup::verify(dir)?;
+                println!(
+                    "{}: complete and intact ({} files verified); nothing changed.",
+                    dir.display(),
+                    m["files"].as_array().map(|a| a.len()).unwrap_or(0)
+                );
+                return Ok(());
+            }
+            let r = crate::backup::restore(dir, &store, args.has("force"))?;
+            println!(
+                "Restored {} files from {}.",
+                r["restored_files"],
+                dir.display()
+            );
+            for x in r["excluded"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  restore separately: {} -> {}",
+                    x["what"].as_str().unwrap_or(""),
+                    x["how"].as_str().unwrap_or("")
+                );
+            }
+            println!("Next: start edge (systemctl start edge), then: edge doctor");
+            Ok(())
+        }
         "doctor" | "preflight" => {
             args.only(&["json", "strict", "external"])?;
             let rep = if cmd == "doctor" {

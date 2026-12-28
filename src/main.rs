@@ -1,6 +1,7 @@
 mod acme;
 mod admin;
 mod api;
+mod backup;
 mod certs;
 mod cli;
 mod config;
