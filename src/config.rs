@@ -121,8 +121,9 @@ pub struct ServerConfig {
     pub upstream_timeout_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub health_interval_secs: u64,
-    /// Removed: release downloads are configured with EDGE_RELEASE_URL in the service
-    /// environment (root-controlled). Kept only to give a clear error for old configs.
+    /// Ignored (kept so configs from 0.1 still load): release downloads are configured with
+    /// EDGE_RELEASE_URL in the root-controlled service environment, because upgrades run as root
+    /// and this file is writable by the edge user. `edge doctor` warns when it is set.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub release_url: String,
     /// Minimum log level: debug, info, warn, error.
@@ -310,9 +311,6 @@ impl Config {
         }
         if !s.bind.is_empty() && s.bind.parse::<IpAddr>().is_err() {
             errs.push(format!("server: bind {:?} is not an IP address", s.bind));
-        }
-        if !s.release_url.is_empty() {
-            errs.push("server: release_url is no longer a config setting (the config is editable by the edge user and the UI, while upgrades run as root); remove it and, for a mirror, set EDGE_RELEASE_URL in the service environment".into());
         }
         if s.state_dir.is_empty() {
             errs.push("server: state_dir must be set".into());

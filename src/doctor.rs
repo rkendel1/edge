@@ -323,6 +323,15 @@ fn configuration(r: &mut Report, store: &ConfigStore) -> Option<Config> {
             "Fix the listed problems, then: edge reload",
         ),
     }
+    if !cfg.server.release_url.is_empty() {
+        r.add(
+            "configuration",
+            "release_url",
+            Level::Warn,
+            format!("server.release_url = {:?} is ignored since 0.2 (upgrades run as root and must not trust this file)", cfg.server.release_url),
+            "Remove it; for a release mirror set EDGE_RELEASE_URL in the edge-upgrade service environment (systemctl edit edge-upgrade.service)",
+        );
+    }
     if let Ok(m) = std::fs::metadata(path) {
         let mode = m.permissions().mode() & 0o777;
         let (lvl, remedy) = if mode & 0o002 != 0 {
