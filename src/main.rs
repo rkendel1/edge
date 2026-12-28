@@ -1,3 +1,7 @@
+mod certs;
+mod config;
+mod util;
+
 fn main() {
-    println!("Hello, world!");
+    println!("edge {}", env!("CARGO_PKG_VERSION"));
 }
