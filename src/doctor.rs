@@ -688,39 +688,29 @@ fn management(r: &mut Report, cfg: &Config, status: &Option<Value>) {
             "",
         );
     } else {
-        let reachable = std::net::TcpStream::connect_timeout(
-            &s.ui_listen
-                .parse()
-                .unwrap_or_else(|_| "127.0.0.1:9180".parse().unwrap()),
-            std::time::Duration::from_secs(2),
-        )
-        .is_ok();
-        let lvl = if reachable || status.is_none() {
-            Level::Pass
-        } else {
-            Level::Warn
-        };
-        r.add(
-            "management",
-            "web UI",
-            if status.is_none() { Level::Info } else { lvl },
-            format!(
-                "{} (loopback only){}",
-                s.ui_listen,
-                if status.is_none() {
-                    ", server not running"
-                } else if reachable {
-                    ", accepting connections"
-                } else {
-                    ", NOT accepting connections"
+        match status {
+            None => r.add("management", "web UI", Level::Info, format!("{} (loopback only), server not running", s.ui_listen), ""),
+            // Ask the server what it actually bound: something else answering on the port is not edge's UI.
+            Some(st) => match st["listen_ui"].as_str().filter(|x| !x.is_empty()) {
+                Some(addr) => {
+                    let reachable = addr.parse().ok().is_some_and(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2)).is_ok());
+                    r.add(
+                        "management",
+                        "web UI",
+                        if reachable { Level::Pass } else { Level::Warn },
+                        format!("{addr} (loopback only){}", if reachable { ", served by edge" } else { ", bound but not accepting" }),
+                        if reachable { "" } else { "See edge logs." },
+                    );
                 }
-            ),
-            if lvl == Level::Warn {
-                "Another process may hold the port; see edge logs."
-            } else {
-                ""
+                None => r.add(
+                    "management",
+                    "web UI",
+                    Level::Warn,
+                    format!("edge could not bind {}: the UI is unavailable (serving is unaffected)", s.ui_listen),
+                    format!("Another process holds the port: ss -ltnp 'sport = :{}'; free it or change ui_listen, then restart edge", s.ui_listen.rsplit(':').next().unwrap_or("")),
+                ),
             },
-        );
+        }
     }
     let pw = crate::ui::password_path(&cfg.state_dir());
     match mode_of(&pw) {
