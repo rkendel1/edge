@@ -15,13 +15,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 use crate::http_util::{Body, BoxError, empty, full, text_response};
 
 const CHUNK: usize = 64 * 1024;
 const MIN_COMPRESS: u64 = 1024;
+/// zlib level 5: same default as Caddy's `encode gzip`.
+const GZIP_LEVEL: u32 = 5;
 
 pub struct StaticSite {
     pub root: PathBuf,
@@ -155,21 +157,84 @@ fn html_escape(s: &str) -> String {
 }
 
 enum Found {
-    File(PathBuf, std::fs::Metadata),
+    File(Picked),
     Redirect(String),
     Listing(PathBuf),
     Missing,
 }
 
-async fn resolve(site: &StaticSite, rel_path: &str, query: Option<&str>) -> Found {
-    let Some(segs) = safe_segments(rel_path) else {
-        return Found::Missing;
-    };
-    let mut path = site.root.clone();
+/// Everything decided about a file response in one blocking-pool hop.
+struct Picked {
+    mime: &'static str,
+    mtime: u64,
+    base_len: u64,
+    encoding: Option<&'static str>,
+    file: std::fs::File,
+    len: u64,
+    /// Whole (possibly compressed) content, for small files.
+    inline: Option<Bytes>,
+    /// Compress while streaming (large compressible files).
+    gzip_stream: bool,
+}
+
+/// Files up to this size are read (and, if needed, compressed) in the blocking hop.
+const INLINE_MAX: u64 = 256 * 1024;
+
+struct Want {
+    br: bool,
+    gzip: bool,
+    range: bool,
+}
+
+/// Canonicalize and require the result to be inside the canonical root.
+fn within_root(root: &Path, p: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(p).ok()?;
+    canon.starts_with(root).then_some(canon)
+}
+
+fn mtime_secs(m: &std::fs::Metadata) -> u64 {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn gzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(data.len() / 3 + 64), Compression::new(GZIP_LEVEL));
+    enc.write_all(data)?;
+    enc.finish()
+}
+
+/// Bounded cache of gzip output for small files, keyed by (path, mtime, size), so an
+/// unchanged file is compressed once rather than on every request. A changed file gets
+/// a new key; when the byte budget is exceeded the cache is simply cleared.
+const GZ_CACHE_MAX_BYTES: usize = 16 << 20;
+type GzKey = (PathBuf, u64, u64);
+static GZ_CACHE: std::sync::Mutex<Option<(usize, std::collections::HashMap<GzKey, Bytes>)>> = std::sync::Mutex::new(None);
+
+fn gz_cache_get(k: &GzKey) -> Option<Bytes> {
+    GZ_CACHE.lock().ok()?.as_ref()?.1.get(k).cloned()
+}
+
+fn gz_cache_put(k: GzKey, v: Bytes) {
+    let Ok(mut g) = GZ_CACHE.lock() else { return };
+    let (size, map) = g.get_or_insert_with(Default::default);
+    if *size + v.len() > GZ_CACHE_MAX_BYTES {
+        map.clear();
+        *size = 0;
+    }
+    *size += v.len();
+    if let Some(old) = map.insert(k, v) {
+        *size -= old.len();
+    }
+}
+
+/// Synchronous resolution: runs on the blocking pool.
+fn resolve_blocking(root: &Path, spa: bool, browse: bool, rel_path: &str, query: Option<&str>, want: Want) -> Found {
+    let Ok(root) = std::fs::canonicalize(root) else { return Found::Missing };
+    let Some(segs) = safe_segments(rel_path) else { return Found::Missing };
+    let mut path = root.clone();
     for s in &segs {
         path.push(s);
     }
-    let found = match tokio::fs::metadata(&path).await {
+    let mut found = match std::fs::metadata(&path) {
         Ok(m) if m.is_dir() => {
             if !rel_path.ends_with('/') {
                 let mut loc = format!("{rel_path}/");
@@ -180,54 +245,78 @@ async fn resolve(site: &StaticSite, rel_path: &str, query: Option<&str>) -> Foun
                 return Found::Redirect(loc);
             }
             let index = path.join("index.html");
-            match tokio::fs::metadata(&index).await {
+            match std::fs::metadata(&index) {
                 Ok(m) if m.is_file() => Some((index, m)),
-                _ if site.browse => {
-                    return within_root(site, &path)
-                        .await
-                        .map(Found::Listing)
-                        .unwrap_or(Found::Missing);
-                }
+                _ if browse => return within_root(&root, &path).map(Found::Listing).unwrap_or(Found::Missing),
                 _ => None,
             }
         }
         Ok(m) if m.is_file() => Some((path, m)),
         _ => None,
     };
-    let found = match found {
-        Some(f) => Some(f),
-        None if site.spa => {
-            let index = site.root.join("index.html");
-            tokio::fs::metadata(&index)
-                .await
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|m| (index, m))
-        }
-        None => None,
-    };
-    match found {
-        Some((p, m)) => match within_root(site, &p).await {
-            Some(p) => Found::File(p, m),
-            None => Found::Missing,
-        },
-        None => Found::Missing,
+    if found.is_none() && spa {
+        let index = root.join("index.html");
+        found = std::fs::metadata(&index).ok().filter(|m| m.is_file()).map(|m| (index, m));
     }
-}
-
-/// Canonicalize and require the result to be inside the (canonical) root.
-async fn within_root(site: &StaticSite, p: &Path) -> Option<PathBuf> {
-    let canon = tokio::fs::canonicalize(p).await.ok()?;
-    let root = tokio::fs::canonicalize(&site.root).await.ok()?;
-    canon.starts_with(&root).then_some(canon)
-}
-
-fn mtime_secs(m: &std::fs::Metadata) -> u64 {
-    m.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    let Some((path, meta)) = found else { return Found::Missing };
+    let Some(path) = within_root(&root, &path) else { return Found::Missing };
+    let mime = mime_for(&path);
+    let mut chosen: Option<(&'static str, PathBuf, u64)> = None;
+    if compressible(mime) {
+        for (coding, ext, ok) in [("br", "br", want.br), ("gzip", "gz", want.gzip)] {
+            if !ok {
+                continue;
+            }
+            let side = crate::util::path_with_suffix(&path, &format!(".{ext}"));
+            if let Ok(m) = std::fs::metadata(&side) {
+                if m.is_file() && within_root(&root, &side).is_some() {
+                    chosen = Some((coding, side, m.len()));
+                    break;
+                }
+            }
+        }
+    }
+    let gzip_live = chosen.is_none() && compressible(mime) && meta.len() >= MIN_COMPRESS && want.gzip && !want.range;
+    let (file_path, len, encoding) = match &chosen {
+        Some((c, p, l)) => (p.clone(), *l, Some(*c)),
+        None if gzip_live => (path.clone(), meta.len(), Some("gzip")),
+        None => (path.clone(), meta.len(), None),
+    };
+    let Ok(mut file) = std::fs::File::open(&file_path) else { return Found::Missing };
+    let mut inline = None;
+    if len <= INLINE_MAX && !want.range {
+        let mut buf = Vec::with_capacity(len as usize);
+        if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
+            return Found::Missing;
+        }
+        if gzip_live {
+            let key = (file_path.clone(), mtime_secs(&meta), meta.len());
+            if let Some(z) = gz_cache_get(&key) {
+                inline = Some(z);
+            } else {
+                match gzip_bytes(&buf) {
+                    Ok(z) => {
+                        let z = Bytes::from(z);
+                        gz_cache_put(key, z.clone());
+                        inline = Some(z);
+                    }
+                    Err(_) => return Found::Missing,
+                }
+            }
+        } else {
+            inline = Some(Bytes::from(buf));
+        }
+    }
+    Found::File(Picked {
+        mime,
+        mtime: mtime_secs(&meta),
+        base_len: meta.len(),
+        encoding,
+        file,
+        len: inline.as_ref().map(|b| b.len() as u64).unwrap_or(len),
+        gzip_stream: gzip_live && inline.is_none(),
+        inline,
+    })
 }
 
 fn etag_matches(header_val: Option<&HeaderValue>, etag: &str) -> bool {
@@ -270,137 +359,83 @@ fn parse_range(v: &str, len: u64) -> Result<Option<(u64, u64)>, ()> {
     Ok(Some((start, end)))
 }
 
-pub async fn serve(
-    site: &StaticSite,
-    method: &Method,
-    headers: &HeaderMap,
-    rel_path: &str,
-    query: Option<&str>,
-) -> Response<Body> {
+pub async fn serve(site: &StaticSite, method: &Method, headers: &HeaderMap, rel_path: &str, query: Option<&str>) -> Response<Body> {
     if method != Method::GET && method != Method::HEAD {
         let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        r.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        r.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         return r;
     }
-    let (path, meta) = match resolve(site, rel_path, query).await {
-        Found::File(p, m) => (p, m),
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let want = Want { br: accepts(headers, "br"), gzip: accepts(headers, "gzip"), range: range_hdr.is_some() };
+    let (root, spa, browse) = (site.root.clone(), site.spa, site.browse);
+    let (rp, q) = (rel_path.to_string(), query.map(str::to_string));
+    let found = tokio::task::spawn_blocking(move || resolve_blocking(&root, spa, browse, &rp, q.as_deref(), want))
+        .await
+        .unwrap_or(Found::Missing);
+    let p = match found {
+        Found::File(p) => p,
         Found::Redirect(loc) => {
-            return Response::builder()
-                .status(StatusCode::PERMANENT_REDIRECT)
-                .header(header::LOCATION, loc)
-                .body(empty())
-                .expect("valid response");
+            return Response::builder().status(StatusCode::PERMANENT_REDIRECT).header(header::LOCATION, loc).body(empty()).expect("valid response");
         }
         Found::Listing(dir) => return listing(&dir, rel_path, method).await,
         Found::Missing => return text_response(StatusCode::NOT_FOUND, "not found"),
     };
-    let mime = mime_for(&path);
-    let mtime = mtime_secs(&meta);
-    let base_etag = format!("\"{:x}-{:x}\"", mtime, meta.len());
-    let last_modified = httpdate::fmt_http_date(UNIX_EPOCH + std::time::Duration::from_secs(mtime));
-
-    // Pick a representation: precompressed sidecar, on-the-fly gzip, or identity.
-    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let mut file_path = path.clone();
-    let mut file_len = meta.len();
-    let mut encoding: Option<&'static str> = None;
-    let mut gzip_live = false;
-    if compressible(mime) {
-        for (coding, ext) in [("br", "br"), ("gzip", "gz")] {
-            if accepts(headers, coding) {
-                let side = crate::util::path_with_suffix(&path, &format!(".{ext}"));
-                if let Ok(m) = tokio::fs::metadata(&side).await {
-                    if m.is_file() && within_root(site, &side).await.is_some() {
-                        file_path = side;
-                        file_len = m.len();
-                        encoding = Some(coding);
-                        break;
-                    }
-                }
-            }
-        }
-        if encoding.is_none()
-            && meta.len() >= MIN_COMPRESS
-            && range_hdr.is_none()
-            && accepts(headers, "gzip")
-        {
-            encoding = Some("gzip");
-            gzip_live = true;
-        }
-    }
-    let etag = match encoding {
+    let base_etag = format!("\"{:x}-{:x}\"", p.mtime, p.base_len);
+    let etag = match p.encoding {
         Some(c) => format!("{}-{c}\"", base_etag.trim_end_matches('"')),
         None => base_etag,
     };
-
+    let last_modified = httpdate::fmt_http_date(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime));
     let mut b = Response::builder()
-        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_TYPE, p.mime)
         .header(header::ETAG, &etag)
         .header(header::LAST_MODIFIED, &last_modified)
-        .header(
-            header::ACCEPT_RANGES,
-            if encoding.is_none() { "bytes" } else { "none" },
-        );
-    if compressible(mime) {
+        .header(header::ACCEPT_RANGES, if p.encoding.is_none() { "bytes" } else { "none" });
+    if compressible(p.mime) {
         b = b.header(header::VARY, "Accept-Encoding");
     }
     if let Some(cc) = &site.cache_control {
         b = b.header(header::CACHE_CONTROL, cc.clone());
     }
-    if let Some(c) = encoding {
+    if let Some(c) = p.encoding {
         b = b.header(header::CONTENT_ENCODING, c);
     }
 
     // Conditional requests (If-None-Match takes precedence over If-Modified-Since).
     let not_modified = if headers.contains_key(header::IF_NONE_MATCH) {
         etag_matches(headers.get(header::IF_NONE_MATCH), &etag)
-    } else if let Some(ims) = headers
-        .get(header::IF_MODIFIED_SINCE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| httpdate::parse_http_date(v).ok())
-    {
-        let ims = ims
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        mtime <= ims
+    } else if let Some(ims) = headers.get(header::IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()).and_then(|v| httpdate::parse_http_date(v).ok()) {
+        p.mtime <= ims.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
     } else {
         false
     };
     if not_modified {
-        return b
-            .status(StatusCode::NOT_MODIFIED)
-            .body(empty())
-            .expect("valid response");
+        return b.status(StatusCode::NOT_MODIFIED).body(empty()).expect("valid response");
     }
 
     let mut start = 0u64;
-    let mut len = file_len;
+    let mut len = p.len;
     let mut status = StatusCode::OK;
-    if encoding.is_none() {
-        if let Some(rv) = range_hdr {
+    if p.encoding.is_none() {
+        if let Some(rv) = &range_hdr {
             let if_range_ok = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
                 None => true,
                 Some(v) if v.starts_with('"') || v.starts_with("W/") => v == etag,
-                Some(v) => {
-                    httpdate::parse_http_date(v).ok()
-                        == Some(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
-                }
+                Some(v) => httpdate::parse_http_date(v).ok() == Some(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime)),
             };
             if if_range_ok {
-                match parse_range(rv, file_len) {
+                match parse_range(rv, p.len) {
                     Ok(Some((s, e))) => {
                         start = s;
                         len = e - s + 1;
                         status = StatusCode::PARTIAL_CONTENT;
-                        b = b.header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{file_len}"));
+                        b = b.header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{}", p.len));
                     }
                     Ok(None) => {}
                     Err(()) => {
                         return b
                             .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                            .header(header::CONTENT_RANGE, format!("bytes */{file_len}"))
+                            .header(header::CONTENT_RANGE, format!("bytes */{}", p.len))
                             .body(empty())
                             .expect("valid response");
                     }
@@ -408,37 +443,22 @@ pub async fn serve(
             }
         }
     }
-    if !gzip_live {
+    if !p.gzip_stream {
         b = b.header(header::CONTENT_LENGTH, len);
     }
     let b = b.status(status);
     if method == Method::HEAD {
         return b.body(empty()).expect("valid response");
     }
-    let mut file = match tokio::fs::File::open(&file_path).await {
-        Ok(f) => f,
-        Err(_) => return text_response(StatusCode::NOT_FOUND, "not found"),
-    };
+    if let Some(data) = p.inline {
+        return b.body(full(data)).expect("valid response");
+    }
+    let mut file = tokio::fs::File::from_std(p.file);
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR, "read error");
     }
-    let body = FileBody {
-        file,
-        remaining: len,
-        buf: vec![0; CHUNK],
-        gzip: None,
-    };
-    if gzip_live {
-        let body = FileBody {
-            gzip: Some(Some(GzEncoder::new(
-                Vec::with_capacity(CHUNK),
-                Compression::new(5),
-            ))),
-            ..body
-        };
-        return b.body(body.boxed()).expect("valid response");
-    }
-    b.body(body.boxed()).expect("valid response")
+    let gzip = p.gzip_stream.then(|| Some(GzEncoder::new(Vec::with_capacity(CHUNK), Compression::new(GZIP_LEVEL))));
+    b.body(FileBody { file, remaining: len, buf: vec![0; CHUNK], gzip }.boxed()).expect("valid response")
 }
 
 /// Streams a file region in 64 KiB chunks, optionally gzip-compressing on the fly.
@@ -566,13 +586,6 @@ async fn listing(dir: &Path, rel_path: &str, method: &Method) -> Response<Body> 
         .expect("valid response")
 }
 
-#[allow(dead_code)]
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 #[cfg(test)]
 mod tests {
