@@ -484,29 +484,8 @@ impl Config {
             }
         }
         if let Some(r) = &self.resolver {
-            let loopback_http = r.url.strip_prefix("http://").is_some_and(|rest| {
-                let host = rest.split(['/', '?']).next().unwrap_or("");
-                let host = host
-                    .rsplit_once(':')
-                    .map(|(h, p)| {
-                        if p.bytes().all(|b| b.is_ascii_digit()) {
-                            h
-                        } else {
-                            host
-                        }
-                    })
-                    .unwrap_or(host);
-                matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.starts_with("127.")
-            });
-            if r.url.starts_with("http://") && !loopback_http {
-                errs.push(format!("resolver: url {:?} must use https:// (plain http is only allowed to a loopback address: keys and secret material would travel in cleartext)", r.url));
-            } else if !(r.url.starts_with("https://") || r.url.starts_with("http://"))
-                || r.url.contains(char::is_whitespace)
-            {
-                errs.push(format!(
-                    "resolver: url must be an http(s) origin (got {:?})",
-                    r.url
-                ));
+            if let Err(e) = check_resolver_url(&r.url) {
+                errs.push(e);
             }
             if r.api_key_file.is_empty() {
                 errs.push(
@@ -581,7 +560,6 @@ impl Config {
     /// Why a static root must not be served, if it would expose Edge's own secrets or system
     /// files (security review H2: a UI admin must not be able to read the edge user's files).
     pub fn sensitive_static_root(&self, root: &Path) -> Option<String> {
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let root = canon(root);
         if root == Path::new("/") {
             return Some("the filesystem root".into());
@@ -601,17 +579,11 @@ impl Config {
                 ));
             }
         }
-        let mut secrets: Vec<PathBuf> = vec![canon(&self.state_dir())];
-        if let Some(r) = &self.resolver {
-            secrets.push(canon(Path::new(&r.api_key_file)));
-            if !r.ca_file.is_empty() {
-                secrets.push(canon(Path::new(&r.ca_file)));
-            }
-        }
-        for r in self.routes.iter().filter(|r| r.tls == TlsMode::Manual) {
-            secrets.push(canon(Path::new(&r.key_file)));
-        }
-        for s in &secrets {
+        for s in self
+            .secret_paths()
+            .iter()
+            .chain(known_secret_paths().iter())
+        {
             if s.starts_with(&root) || root.starts_with(s) {
                 return Some(format!(
                     "it overlaps {} (Edge's keys or state)",
@@ -620,6 +592,92 @@ impl Config {
             }
         }
         None
+    }
+
+    /// Paths holding Edge's own secrets or state (canonicalized). Every path seen is also
+    /// remembered for the life of the process, so removing a manual-TLS route and then serving
+    /// its key directory in a second step is still refused.
+    pub fn secret_paths(&self) -> Vec<PathBuf> {
+        let mut v = vec![canon(&self.state_dir())];
+        if let Some(r) = &self.resolver {
+            v.push(canon(Path::new(&r.api_key_file)));
+            if !r.ca_file.is_empty() {
+                v.push(canon(Path::new(&r.ca_file)));
+            }
+        }
+        for r in self
+            .routes
+            .iter()
+            .filter(|r| r.tls == TlsMode::Manual && !r.key_file.is_empty())
+        {
+            v.push(canon(Path::new(&r.key_file)));
+        }
+        if let Ok(mut known) = KNOWN_SECRETS.lock() {
+            known.extend(v.iter().cloned());
+        }
+        v
+    }
+}
+
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+static KNOWN_SECRETS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn known_secret_paths() -> Vec<PathBuf> {
+    KNOWN_SECRETS
+        .lock()
+        .map(|k| k.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Remember the secret paths of every archived config version (called at server start).
+pub fn remember_history_secrets(store: &ConfigStore) {
+    for h in store.history() {
+        if let Ok(c) = std::fs::read_to_string(&h.path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| Config::parse(&t))
+        {
+            c.secret_paths();
+        }
+    }
+}
+
+/// A Resolver URL must be https, or plain http to a loopback address. Parsed, not prefix-matched:
+/// `http://127.0.0.1@evil.example` is a request to evil.example.
+pub fn check_resolver_url(url: &str) -> Result<(), String> {
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|_| format!("resolver: url {url:?} is not a valid URL"))?;
+    let auth = uri
+        .authority()
+        .ok_or_else(|| format!("resolver: url {url:?} has no host"))?;
+    if auth.as_str().contains('@') {
+        return Err(format!(
+            "resolver: url {url:?} must not contain user information"
+        ));
+    }
+    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") => {
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if loopback {
+                Ok(())
+            } else {
+                Err(format!(
+                    "resolver: url {url:?} must use https:// (plain http is only allowed to a loopback address: keys and secret material would travel in cleartext)"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "resolver: url must be an http(s) origin (got {url:?})"
+        )),
     }
 }
 
@@ -870,7 +928,12 @@ impl ConfigStore {
 
     /// Restore a history entry (default: most recent). The current config is archived first,
     /// so a rollback can itself be rolled back.
-    pub fn rollback(&self, id: Option<&str>) -> Result<HistoryEntry, String> {
+    /// Rollback with an extra check of (current, candidate) before anything is written.
+    pub fn rollback_checked(
+        &self,
+        id: Option<&str>,
+        check: impl FnOnce(&Config, &Config) -> Result<(), String>,
+    ) -> Result<HistoryEntry, String> {
         let _lock = util::FileLock::acquire(&self.lock_path())
             .map_err(|e| format!("cannot lock config: {e}"))?;
         let hist = self.history();
@@ -894,6 +957,8 @@ impl ConfigStore {
                 errs.join("\n  - ")
             )
         })?;
+        let current = self.load()?;
+        check(&current, &cfg)?;
         self.save_locked(&cfg)?;
         Ok(entry)
     }
@@ -1032,7 +1097,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.load().unwrap().routes.len(), 2);
         assert_eq!(store.history().len(), 1);
-        let restored = store.rollback(None).unwrap();
+        let restored = store.rollback_checked(None, |_, _| Ok(())).unwrap();
         assert!(restored.id.parse::<u128>().is_ok());
         let c = store.load().unwrap();
         assert_eq!(c.routes.len(), 1);

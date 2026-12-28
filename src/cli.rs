@@ -771,13 +771,59 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "config" => cmd_config(&args, &store),
         "logs" => cmd_logs(&args, &store),
         "ui" => cmd_ui(&args, &store),
+        // Internal: the unprivileged halves of backup/restore (started by the root CLI).
+        "backup-collect" => {
+            println!("{}", crate::backup::collect(&store)?);
+            Ok(())
+        }
+        "backup-record" => {
+            crate::backup::record(
+                &store,
+                args.pos.get(1).map(|s| s.as_str()).unwrap_or(""),
+                args.pos.get(2).and_then(|n| n.parse().ok()).unwrap_or(0),
+            );
+            Ok(())
+        }
+        "restore-apply" => {
+            args.only(&["force"])?;
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
+                .map_err(|e| e.to_string())?;
+            let payload: serde_json::Value =
+                serde_json::from_str(&input).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                crate::backup::apply(&payload, &store, args.has("force"))?
+            );
+            Ok(())
+        }
         "backup" => {
             args.only(&[])?;
             let dir = args
                 .pos
                 .get(1)
                 .ok_or("usage: edge backup <new-directory>")?;
-            let m = crate::backup::backup(&store, std::path::Path::new(dir))?;
+            let target = std::path::Path::new(dir);
+            let m =
+                match service_identity(&store)? {
+                    // Root on an installed host: the service user reads its own files; root only
+                    // writes the backup (a root-owned 0700 directory the service cannot serve).
+                    Some(id) if is_root() => {
+                        let collected: serde_json::Value = serde_json::from_slice(
+                            &as_service_user(id, &store, &["backup-collect"], None)?,
+                        )
+                        .map_err(|e| format!("bad collected data: {e}"))?;
+                        let m = crate::backup::write(&collected, target)?;
+                        let n = m["files"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0)
+                            .to_string();
+                        let _ = as_service_user(id, &store, &["backup-record", dir, &n], None);
+                        m
+                    }
+                    _ => crate::backup::backup(&store, target)?,
+                };
             println!(
                 "Backup written to {dir} ({} files, mode 0700/0600, SHA-256 manifest).",
                 m["files"].as_array().map(|a| a.len()).unwrap_or(0)
@@ -807,7 +853,25 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            let r = crate::backup::restore(dir, &store, args.has("force"))?;
+            let r = match service_identity(&store)? {
+                // Root reads and verifies its backup; the service user applies it to its files.
+                Some(id) if is_root() => {
+                    let payload = crate::backup::load_for_restore(dir)?;
+                    let flags: &[&str] = if args.has("force") {
+                        &["restore-apply", "--force"]
+                    } else {
+                        &["restore-apply"]
+                    };
+                    serde_json::from_slice(&as_service_user(
+                        id,
+                        &store,
+                        flags,
+                        Some(payload.to_string().into_bytes()),
+                    )?)
+                    .map_err(|e| format!("bad restore result: {e}"))?
+                }
+                _ => crate::backup::restore(dir, &store, args.has("force"))?,
+            };
             println!(
                 "Restored {} files from {}.",
                 r["restored_files"],
@@ -818,6 +882,13 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
                     "  restore separately: {} -> {}",
                     x["what"].as_str().unwrap_or(""),
                     x["how"].as_str().unwrap_or("")
+                );
+            }
+            for x in r["copy_manually"].as_array().cloned().unwrap_or_default() {
+                println!(
+                    "  copy manually (outside Edge's directories): {} -> {}",
+                    x["from"].as_str().unwrap_or(""),
+                    x["to"].as_str().unwrap_or("")
                 );
             }
             println!("Next: start edge (systemctl start edge), then: edge doctor");
@@ -1201,13 +1272,30 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
             let Some((cmd, cmd_args)) = child.split_first() else { return Err(usage.into()) };
             let cfg = store.load()?;
             let mut rc = cfg.resolver.clone().ok_or("Resolver integration is not configured ([resolver] section)")?;
-            // The application's key is sent to this Resolver: the application owner can pin it
-            // instead of trusting the config file (which the edge user can edit).
-            if let Some(u) = args.get("resolver-url") {
-                rc.url = u.to_string();
-            }
-            if let Some(ca) = args.get("ca-file") {
-                rc.ca_file = ca.to_string();
+            // The application's key is sent to this Resolver, and what it returns becomes the
+            // program's environment. The config file belongs to the edge user, so unless the
+            // caller owns it, the caller must pin the Resolver: --resolver-url (and --ca-file
+            // for a private CA; the config's ca_file is then ignored).
+            match args.get("resolver-url") {
+                Some(u) => {
+                    config::check_resolver_url(u)?;
+                    rc.url = u.to_string();
+                    rc.ca_file = args.get("ca-file").unwrap_or("").to_string();
+                }
+                None => {
+                    use std::os::unix::fs::MetadataExt;
+                    let owner = std::fs::metadata(&store.path).map(|m| m.uid()).map_err(|e| e.to_string())?;
+                    // SAFETY: geteuid has no preconditions.
+                    if owner != unsafe { libc::geteuid() } {
+                        return Err(format!(
+                            "{} belongs to another user, who could redirect your application key; pass --resolver-url URL (and --ca-file PEM for a private CA)",
+                            store.path.display()
+                        ));
+                    }
+                    if let Some(ca) = args.get("ca-file") {
+                        rc.ca_file = ca.to_string();
+                    }
+                }
             }
             let key = std::fs::read_to_string(kf).map_err(|e| format!("{kf}: {e}"))?;
             let c = crate::resolver::ResolverClient::new(&rc);
@@ -1255,32 +1343,130 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
     }
 }
 
-/// Root must not act on files the service user controls (it could plant symlinks there).
-/// Commands that only manage Edge's config and state therefore run as the owner of the
-/// config directory (the `edge` user on an installed system). Commands that need root
-/// (install, upgrade, rollback) or whose identity the operator chooses (vars exec, run)
-/// keep their identity.
-fn drop_root_if_managing(cmd: &str, args: &Args, store: &ConfigStore) -> Result<(), String> {
+fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return Ok(());
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The config, read the way root may read a file the service user controls: no symlink, a small
+/// regular file, and errors never shown (they could quote the content of another file).
+fn read_config_quietly(path: &std::path::Path) -> Option<config::Config> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.len() > 1 << 20 {
+        return None;
     }
-    let keeps_identity = matches!(
-        cmd,
-        "install" | "upgrade" | "rollback" | "run" | "help" | "version"
-    ) || (cmd == "vars"
-        && args.pos.get(1).map(|s| s.as_str()) == Some("exec"));
-    if keeps_identity {
-        return Ok(());
-    }
+    let mut text = String::new();
+    f.take(1 << 20).read_to_string(&mut text).ok()?;
+    config::Config::parse(&text).ok()
+}
+
+/// The unprivileged user that owns Edge's config directory or state directory (the `edge` user
+/// on an installed host): (uid, primary gid from the passwd entry). None when everything is
+/// owned by root (or nothing is installed yet).
+fn service_identity(store: &ConfigStore) -> Result<Option<(u32, u32)>, String> {
     let dir = store
         .path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
-    match util::owner_of(dir) {
-        Some((uid, gid)) if uid != 0 => util::drop_privileges(uid, gid)
+    let mut owners = vec![util::owner_of(dir)];
+    if let Some(cfg) = read_config_quietly(&store.path) {
+        owners.push(util::owner_of(&cfg.state_dir()));
+    }
+    let users: std::collections::BTreeSet<u32> = owners
+        .into_iter()
+        .flatten()
+        .map(|(u, _)| u)
+        .filter(|u| *u != 0)
+        .collect();
+    match users.len() {
+        0 => Ok(None),
+        1 => {
+            let uid = *users.iter().next().unwrap();
+            let gid = util::primary_gid(uid)
+                .ok_or_else(|| format!("uid {uid} owns Edge's files but has no passwd entry"))?;
+            if gid == 0 {
+                return Err(format!(
+                    "the service user (uid {uid}) has primary group root; refusing to act for it"
+                ));
+            }
+            Ok(Some((uid, gid)))
+        }
+        _ => Err(format!(
+            "Edge's config and state directories are owned by different users ({users:?}); fix ownership (sudo edge install) first"
+        )),
+    }
+}
+
+/// Run this binary as the service user and return its stdout.
+fn as_service_user(
+    id: (u32, u32),
+    store: &ConfigStore,
+    args: &[&str],
+    stdin: Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(exe)
+        .arg("--config")
+        .arg(&store.path)
+        .args(args)
+        .uid(id.0)
+        .gid(id.1)
+        .current_dir("/")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start the unprivileged helper: {e}"))?;
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&input)
+            .map_err(|e| e.to_string())?;
+    } else {
+        drop(child.stdin.take());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err.trim().trim_start_matches("error: ").to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// Root must not act on files the service user controls (it could plant symlinks there, or
+/// point the config at files root can read). Commands that only manage Edge's config and state
+/// run as the service user; backup/restore split the work (see above); commands that need root
+/// (install, upgrade, rollback) or whose identity the operator chooses (vars exec) keep it.
+fn drop_root_if_managing(cmd: &str, args: &Args, store: &ConfigStore) -> Result<(), String> {
+    if !is_root() {
+        return Ok(());
+    }
+    let keeps_identity = matches!(
+        cmd,
+        "install" | "upgrade" | "rollback" | "help" | "version" | "backup" | "restore"
+    ) || (cmd == "vars"
+        && args.pos.get(1).map(|s| s.as_str()) == Some("exec"));
+    if keeps_identity {
+        return Ok(());
+    }
+    match service_identity(store)? {
+        Some((uid, _)) if cmd == "run" => Err(format!(
+            "refusing to run the server as root: its config and state belong to uid {uid}. Run it as that user (systemd does: systemctl start edge)"
+        )),
+        Some((uid, gid)) => util::drop_privileges(uid, gid)
             .map_err(|e| format!("cannot switch to the service user (uid {uid}): {e}")),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }

@@ -89,6 +89,7 @@ pub struct Runtime {
 
 impl Runtime {
     fn build(config: Config, registry: &UpstreamRegistry, generation: u64) -> Runtime {
+        let forbidden = std::sync::Arc::new(config.secret_paths());
         let routes = config
             .routes
             .iter()
@@ -106,7 +107,9 @@ impl Runtime {
                         .collect()
                 };
                 let handler = if r.is_static() {
-                    Handler::Static(StaticSite::new(&r.root, r.spa, r.browse, &r.cache_control))
+                    let mut site = StaticSite::new(&r.root, r.spa, r.browse, &r.cache_control);
+                    site.forbidden = forbidden.clone();
+                    Handler::Static(site)
                 } else {
                     let ups = r
                         .upstreams
@@ -535,6 +538,7 @@ fn tls_config(certs: Arc<CertStore>) -> Arc<rustls::ServerConfig> {
 
 pub async fn run(config_path: PathBuf) -> Result<(), String> {
     let store = ConfigStore::new(&config_path);
+    crate::config::remember_history_secrets(&store);
     if !store.exists() {
         warn!(
             "{} does not exist; starting with no routes (use `edge expose` to add one)",

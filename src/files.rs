@@ -30,6 +30,9 @@ pub struct StaticSite {
     pub spa: bool,
     pub browse: bool,
     pub cache_control: Option<HeaderValue>,
+    /// Edge's own secrets and state: never served, even if the root is later swapped for a
+    /// link that leads there (checked on every request after canonicalization).
+    pub forbidden: std::sync::Arc<Vec<PathBuf>>,
 }
 
 impl StaticSite {
@@ -44,6 +47,7 @@ impl StaticSite {
             cache_control: HeaderValue::from_str(cache_control)
                 .ok()
                 .filter(|_| !cache_control.is_empty()),
+            forbidden: Default::default(),
         }
     }
 }
@@ -242,6 +246,7 @@ fn resolve_blocking(
     rel_path: &str,
     query: Option<&str>,
     want: Want,
+    forbidden: &[PathBuf],
 ) -> Found {
     let Ok(root) = std::fs::canonicalize(root) else {
         return Found::Missing;
@@ -267,6 +272,12 @@ fn resolve_blocking(
             match std::fs::metadata(&index) {
                 Ok(m) if m.is_file() => Some((index, m)),
                 _ if browse => {
+                    if forbidden
+                        .iter()
+                        .any(|f| path.starts_with(f) || root.starts_with(f) || f.starts_with(&path))
+                    {
+                        return Found::Missing;
+                    }
                     return within_root(&root, &path)
                         .map(Found::Listing)
                         .unwrap_or(Found::Missing);
@@ -290,6 +301,12 @@ fn resolve_blocking(
     let Some(path) = within_root(&root, &path) else {
         return Found::Missing;
     };
+    if forbidden
+        .iter()
+        .any(|f| path.starts_with(f) || root.starts_with(f))
+    {
+        return Found::Missing;
+    }
     let mime = mime_for(&path);
     let mut chosen: Option<(&'static str, PathBuf, u64)> = None;
     if compressible(mime) {
@@ -421,9 +438,10 @@ pub async fn serve(
         range: range_hdr.is_some(),
     };
     let (root, spa, browse) = (site.root.clone(), site.spa, site.browse);
+    let forbidden = site.forbidden.clone();
     let (rp, q) = (rel_path.to_string(), query.map(str::to_string));
     let found = tokio::task::spawn_blocking(move || {
-        resolve_blocking(&root, spa, browse, &rp, q.as_deref(), want)
+        resolve_blocking(&root, spa, browse, &rp, q.as_deref(), want, &forbidden)
     })
     .await
     .unwrap_or(Found::Missing);

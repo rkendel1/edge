@@ -226,6 +226,16 @@ pub fn owner_of(dir: &Path) -> Option<(u32, u32)> {
     fs::metadata(dir).ok().map(|m| (m.uid(), m.gid()))
 }
 
+/// Primary group of `uid` from the passwd database.
+pub fn primary_gid(uid: u32) -> Option<u32> {
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16384];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: getpwuid_r with valid buffers; result checked.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+    (rc == 0 && !out.is_null()).then_some(pw.pw_gid)
+}
+
 /// Irreversibly switch this process to `uid`/`gid` (supplementary groups cleared).
 pub fn drop_privileges(uid: u32, gid: u32) -> io::Result<()> {
     // SAFETY: plain libc identity calls; results checked below.

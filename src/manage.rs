@@ -441,7 +441,17 @@ pub fn replace_config_text(store: &ConfigStore, text: &str, actor: &str) -> Resu
 }
 
 pub fn rollback(store: &ConfigStore, id: Option<&str>, actor: &str) -> Result<String, ApiError> {
-    let r = store.rollback(id).map(|e| e.id).map_err(ApiError::from);
+    let ui = actor.starts_with("ui:");
+    let r = store
+        .rollback_checked(id, |current, candidate| {
+            if ui && (candidate.resolver != current.resolver || candidate.server.state_dir != current.server.state_dir) {
+                return Err("this version has a different [resolver] section or server.state_dir; only the host operator can restore it (sudo edge config rollback)".into());
+            }
+            // Old versions are held to today's rules (e.g. no static root over Edge's keys).
+            check_deep(candidate)
+        })
+        .map(|e| e.id)
+        .map_err(ApiError::from);
     audited(store, actor, "rollback config", id.unwrap_or("latest"), r)
 }
 

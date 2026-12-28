@@ -222,6 +222,19 @@ unsafe fn chown_dir_fd(
                     continue;
                 }
             }
+            // A hard link to a file elsewhere (e.g. /etc/shadow, where protected_hardlinks is
+            // off) must not be given away: refuse multiply-linked regular files.
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstatat(fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                && st.st_nlink > 1
+            {
+                return Err(format!(
+                    "{} has {} hard links; refusing to change its owner (remove the extra links)",
+                    shown.join(&name).display(),
+                    st.st_nlink
+                ));
+            }
             if libc::fchownat(fd, cname.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) != 0 {
                 return Err(format!(
                     "chown {}: {}",
@@ -540,8 +553,19 @@ fn swap_in(exe: &Path, new: &Path, prev: &Path) -> Result<(), String> {
     std::fs::rename(new, exe).map_err(|e| format!("cannot replace {}: {e}", exe.display()))
 }
 
+/// Where to check that the restarted service is healthy. Root never reads the config to find
+/// out (the file is writable by the edge user and could be a symlink to a secret, whose
+/// content would surface in error messages): it uses the fixed system location.
+fn health_socket(store: &ConfigStore) -> Config {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return Config::default();
+    }
+    store.load().unwrap_or_default()
+}
+
 pub fn upgrade(args: &Args, store: &ConfigStore) -> Result<(), String> {
-    let cfg = store.load()?;
+    let cfg = health_socket(store);
     let (exe, new, prev) = exe_paths()?;
     let data = fetch_new_binary(args, &cfg)?;
     util::atomic_write(&new, &data, 0o755)
@@ -616,7 +640,7 @@ pub fn rollback(args: &Args, store: &ConfigStore) -> Result<(), String> {
         return Ok(());
     }
     systemctl(&["restart", "edge"])?;
-    let cfg = store.load()?;
+    let cfg = health_socket(store);
     wait_for_version(&cfg, Some(&target), Duration::from_secs(20))?;
     println!("edge {target} is running.");
     Ok(())
@@ -670,8 +694,26 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?))
 }
 
+/// Semantic-version ordering including pre-releases: 0.2.0-rc.1 < 0.2.0-rc.2 < 0.2.0 < 0.2.1.
 pub fn version_newer(candidate: &str, current: &str) -> bool {
-    matches!((parse_version(candidate), parse_version(current)), (Some(a), Some(b)) if a > b)
+    match (semver_key(candidate), semver_key(current)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+/// ((major, minor, patch), is-final, pre-release word, pre-release number)
+type SemverKey = ((u64, u64, u64), bool, String, u64);
+
+fn semver_key(v: &str) -> Option<SemverKey> {
+    let core = parse_version(v)?;
+    match v.trim().trim_start_matches('v').split_once('-') {
+        None => Some((core, true, String::new(), 0)),
+        Some((_, p)) => {
+            let (w, n) = p.split_once('.').unwrap_or((p, "0"));
+            Some((core, false, w.to_string(), n.parse().unwrap_or(0)))
+        }
+    }
 }
 
 /// Latest release version, from the `<release_url>/latest` redirect (GitHub-style).
@@ -732,6 +774,13 @@ pub fn request_upgrade(
     actor: &str,
 ) -> Result<String, crate::manage::ApiError> {
     use crate::manage::ApiError;
+    if action != "upgrade" {
+        return Err(ApiError::new(
+            403,
+            "binary rollback is not available from the web UI",
+            "The previous binary may predate security fixes; run `sudo edge rollback` on the server.",
+        ));
+    }
     if !upgrade_helper_installed() {
         return Err(ApiError::new(
             409,
@@ -767,15 +816,12 @@ pub fn request_upgrade(
 
 /// Executed by edge-upgrade.service (as root): perform the queued request, record the result.
 pub fn run_request(path: &Path, store: &ConfigStore) -> Result<(), String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = read_request_file(path);
     let _ = std::fs::remove_file(path);
+    let text = text?;
     let req: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     let action = req["action"].as_str().unwrap_or("").to_string();
-    let result = validate_request(&req).and_then(|args| match action.as_str() {
-        "upgrade" => upgrade(&args, store),
-        _ => rollback(&args, store),
-    });
+    let result = validate_request(&req).and_then(|args| upgrade(&args, store));
     let rec = serde_json::json!({
         "action": action, "ok": result.is_ok(), "actor": req["actor"], "finished_at": util::unix_now(),
         "message": match &result { Ok(()) => format!("{action} completed; running {}", current_version_on_disk()), Err(e) => e.clone() },
@@ -787,16 +833,37 @@ pub fn run_request(path: &Path, store: &ConfigStore) -> Result<(), String> {
 
 /// The request file is written by the (unprivileged) edge user and acted on by root:
 /// accept only a known action and a strict version that is newer than the installed one.
+/// Read the (edge-user-writable) request as root: a small regular file, never through a link.
+fn read_request_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot open the request: {e}"))?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.is_file() || m.len() > 4096 {
+        return Err("refusing request: not a small regular file".into());
+    }
+    let mut text = String::new();
+    f.take(4096)
+        .read_to_string(&mut text)
+        .map_err(|_| "refusing request: unreadable".to_string())?;
+    Ok(text)
+}
+
 fn validate_request(req: &serde_json::Value) -> Result<Args, String> {
     let action = req["action"].as_str().unwrap_or("");
-    if !matches!(action, "upgrade" | "rollback") {
-        return Err(format!("refusing request: unknown action {action:?}"));
+    // Only upgrades to a newer release. Rollback installs whatever binary was there before,
+    // which may predate security fixes, so it needs the host operator: `sudo edge rollback`.
+    if action != "upgrade" {
+        return Err(format!(
+            "refusing request: {action:?} is not allowed from the web UI; run `sudo edge rollback` on the server"
+        ));
     }
     let mut flags = Vec::new();
     if let Some(v) = req["version"].as_str() {
-        if action != "upgrade" {
-            return Err("refusing request: rollback takes no version".into());
-        }
         let v =
             strict_version(v).ok_or_else(|| format!("refusing request: invalid version {v:?}"))?;
         if !version_newer(&v, env!("CARGO_PKG_VERSION")) {
@@ -854,7 +921,20 @@ mod tests {
                 .contains("not newer"),
             "no downgrades from the helper"
         );
-        assert!(req(serde_json::json!({"action": "rollback", "version": "99.0.0"})).is_err());
+        assert!(
+            req(serde_json::json!({"action": "rollback"})).is_err(),
+            "rollback needs the root CLI"
+        );
+        assert!(
+            version_newer("0.2.0", "0.2.0-rc.1")
+                && version_newer("0.2.0-rc.2", "0.2.0-rc.1")
+                && version_newer("0.2.1-rc.1", "0.2.0")
+        );
+        assert!(
+            !version_newer("0.2.0-rc.1", "0.2.0")
+                && !version_newer("0.2.0", "0.2.0")
+                && !version_newer("0.1.9", "0.2.0-rc.1")
+        );
         assert_eq!(
             req(serde_json::json!({"action": "upgrade", "version": "99.0.0"}))
                 .unwrap()
@@ -865,6 +945,27 @@ mod tests {
             req(serde_json::json!({"action": "upgrade"})).is_ok(),
             "latest"
         );
+    }
+
+    #[test]
+    fn helper_reads_only_small_regular_request_files() {
+        let d = std::env::temp_dir().join(format!(
+            "edge-req-{}-{}",
+            std::process::id(),
+            util::unix_now_millis()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("secret"), "root:$y$hash").unwrap();
+        std::os::unix::fs::symlink(d.join("secret"), d.join("link.json")).unwrap();
+        assert!(
+            read_request_file(&d.join("link.json")).is_err(),
+            "never through a symlink"
+        );
+        std::fs::write(d.join("big.json"), vec![b' '; 5000]).unwrap();
+        assert!(read_request_file(&d.join("big.json")).is_err(), "size cap");
+        std::fs::write(d.join("ok.json"), r#"{"action":"upgrade"}"#).unwrap();
+        assert!(read_request_file(&d.join("ok.json")).is_ok());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

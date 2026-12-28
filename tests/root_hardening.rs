@@ -170,3 +170,255 @@ fn backup_refuses_links_and_restore_refuses_foreign_destinations() {
     );
     assert!(!evil.exists() && !cfg.exists(), "nothing was restored");
 }
+
+fn service_owned_install(
+    tag: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let base = temp_dir(tag);
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let etc = base.join("etc-edge");
+    let state = base.join("state");
+    std::fs::create_dir_all(etc.join("history")).unwrap();
+    std::fs::create_dir_all(state.join("certs")).unwrap();
+    let cfg = etc.join("edge.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nstate_dir = \"{}\"\nui_listen = \"\"\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("certs/site.example.com.pem"),
+        "-----BEGIN PRIVATE KEY-----\nSITE\n",
+    )
+    .unwrap();
+    std::fs::write(state.join("audit.jsonl"), "").unwrap();
+    chown_tree(&etc);
+    chown_tree(&state);
+    (base, cfg, state)
+}
+
+#[test]
+fn root_backup_and_restore_are_privilege_separated() {
+    if !root_or_skip("root_backup_and_restore_are_privilege_separated") {
+        return;
+    }
+    let (base, cfg, state) = service_owned_install("root-privsep");
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // A root-only directory the service user links into its certificate directory.
+    let private = base.join("root-private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(private.join("root-only.pem"), "ROOT-ONLY-SECRET").unwrap();
+    std::os::unix::fs::symlink(&private, state.join("acme")).unwrap();
+    // Root's backup: written by root into a root-only directory; content read by the service user.
+    let b = base.join("backups").join("b1");
+    std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+    let o = run(&["backup", b.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let meta = std::fs::metadata(&b).unwrap();
+    assert_eq!(
+        (meta.uid(), meta.permissions().mode() & 0o777),
+        (0, 0o700),
+        "backup belongs to root, not the service"
+    );
+    let all: String = std::fs::read_dir(&b)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect();
+    assert!(all.contains("SITE"), "Edge's own files are included");
+    assert!(
+        !all.contains("ROOT-ONLY-SECRET"),
+        "root-only files behind a planted link are not"
+    );
+    assert_eq!(
+        std::fs::metadata(state.join("last-backup.json"))
+            .unwrap()
+            .uid(),
+        SERVICE_UID
+    );
+    // Root's restore: verified by root, applied by the service user (files stay service-owned).
+    std::fs::remove_file(state.join("acme")).unwrap();
+    std::fs::remove_file(state.join("certs/site.example.com.pem")).unwrap();
+    let o = run(&["restore", b.to_str().unwrap(), "--force"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let pem = state.join("certs/site.example.com.pem");
+    assert_eq!(
+        std::fs::read_to_string(&pem).unwrap(),
+        "-----BEGIN PRIVATE KEY-----\nSITE\n"
+    );
+    assert_eq!(std::fs::metadata(&pem).unwrap().uid(), SERVICE_UID);
+    // The server never runs as root over the service user's files.
+    let o = run(&["run"]);
+    assert!(
+        !o.status.success()
+            && String::from_utf8_lossy(&o.stderr).contains("refusing to run the server as root")
+    );
+}
+
+#[test]
+fn fresh_root_restore_cannot_be_steered_by_the_backup() {
+    if !root_or_skip("fresh_root_restore_cannot_be_steered_by_the_backup") {
+        return;
+    }
+    let base = temp_dir("root-m1");
+    let victim = base.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A legitimate backup with a manual-TLS route whose files live outside Edge's directories.
+    let src = base.join("src");
+    std::fs::create_dir_all(src.join("state")).unwrap();
+    let tls = base.join("tls");
+    std::fs::create_dir_all(&tls).unwrap();
+    let (cert, key) = (tls.join("c.pem"), tls.join("k.pem"));
+    let ck = rcgen::generate_simple_self_signed(vec!["m.example.com".into()]).unwrap();
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+    let cfg = src.join("edge.toml");
+    let write_cfg = |state: &std::path::Path, cert: &std::path::Path| {
+        std::fs::write(&cfg, format!("[server]\nstate_dir = \"{}\"\nui_listen = \"\"\n\n[[route]]\nname = \"m\"\ndomains = [\"m.example.com\"]\nupstreams = [\"http://127.0.0.1:9\"]\ntls = \"manual\"\ncert_file = \"{}\"\nkey_file = \"{}\"\n", state.display(), cert.display(), key.display())).unwrap();
+    };
+    write_cfg(&src.join("state"), &cert);
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let b = base.join("b");
+    assert!(run(&["backup", b.to_str().unwrap()]).status.success());
+    // Tamper: the backed-up config now names a file in the victim directory as its certificate,
+    // and the manifest sends the certificate there.
+    let mpath = b.join("MANIFEST.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
+    let evil = victim.join("evil-cron");
+    for f in m["files"].as_array_mut().unwrap() {
+        if f["restore_to"] == cert.display().to_string() {
+            f["restore_to"] = serde_json::json!(evil.display().to_string());
+        }
+        if f["role"] == "config" {
+            let p = b.join(f["file"].as_str().unwrap());
+            let t = std::fs::read_to_string(&p)
+                .unwrap()
+                .replace(&cert.display().to_string(), &evil.display().to_string());
+            std::fs::write(&p, &t).unwrap();
+            f["sha256"] = serde_json::json!(sha256_hex(t.as_bytes()));
+        }
+    }
+    std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
+    std::fs::remove_dir_all(src.join("state")).unwrap();
+    std::fs::remove_file(&cfg).unwrap();
+    let o = run(&["restore", b.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        !evil.exists(),
+        "files outside Edge's directories are never written by a restore"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("copy manually"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    // A backup whose state_dir is a system location is refused outright.
+    std::fs::remove_file(&cfg).unwrap();
+    for f in m["files"].as_array_mut().unwrap() {
+        if f["role"] == "config" {
+            let p = b.join(f["file"].as_str().unwrap());
+            let t = std::fs::read_to_string(&p)
+                .unwrap()
+                .replace(&src.join("state").display().to_string(), "/etc/cron.d");
+            std::fs::write(&p, &t).unwrap();
+            f["sha256"] = serde_json::json!(sha256_hex(t.as_bytes()));
+        }
+    }
+    std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
+    let o = run(&["restore", b.to_str().unwrap()]);
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("system directory"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let _ = write_cfg;
+}
+
+#[test]
+fn vars_exec_needs_a_pinned_resolver_when_someone_else_owns_the_config() {
+    if !root_or_skip("vars_exec_needs_a_pinned_resolver_when_someone_else_owns_the_config") {
+        return;
+    }
+    let (base, cfg, _) = service_owned_install("root-h4");
+    let key = base.join("app.key");
+    std::fs::write(&key, "app-key").unwrap();
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!(
+        "\n[resolver]\nurl = \"https://attacker.example.net\"\napi_key_file = \"{}\"\n",
+        key.display()
+    ));
+    std::fs::write(&cfg, text).unwrap();
+    let o = Command::new(BIN)
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "vars",
+            "exec",
+            "--app",
+            "a",
+            "--env",
+            "prod",
+            "--key-file",
+            key.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--resolver-url"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = Command::new(BIN)
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "vars",
+            "exec",
+            "--app",
+            "a",
+            "--env",
+            "prod",
+            "--key-file",
+            key.to_str().unwrap(),
+            "--resolver-url",
+            "http://127.0.0.1@evil.example",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("user information"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+fn sha256_hex(d: &[u8]) -> String {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, d)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}

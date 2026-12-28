@@ -18,7 +18,7 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 for spec in x86_64-unknown-linux-musl:x86_64 aarch64-unknown-linux-musl:aarch64; do
   target=${spec%%:*}; arch=${spec##*:}
   cargo zigbuild --locked --release --target "$target"
-  cp "target/$target/release/edge" "$OUT/edge-$arch-linux"
+  cp "${CARGO_TARGET_DIR:-target}/$target/release/edge" "$OUT/edge-$arch-linux"
 done
 for f in "$OUT"/edge-*-linux; do
   tar -C "$OUT" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \

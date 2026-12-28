@@ -165,13 +165,18 @@ impl UiState {
         self.failures
             .lock()
             .unwrap()
-            .get(&ip)
+            .get(&lockout_key(ip))
             .is_some_and(|(_, until)| *until > util::unix_now())
     }
 
     fn record_failure(&self, ip: IpAddr) {
         let mut f = self.failures.lock().unwrap();
-        let e = f.entry(ip).or_insert((0, 0));
+        if f.len() > 10_000 {
+            // Bounded memory under a distributed attack: keep only active lockouts.
+            let now = util::unix_now();
+            f.retain(|_, (_, until)| *until > now);
+        }
+        let e = f.entry(lockout_key(ip)).or_insert((0, 0));
         e.0 += 1;
         if e.0 >= MAX_FAILURES {
             *e = (0, util::unix_now() + LOCKOUT_SECS);
@@ -431,6 +436,7 @@ async fn handle_inner(
                     "management UI: failed password login from {}",
                     peer.ip()
                 );
+                drop(_permit); // don't hold a verification slot during the delay
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 return error_response(&ApiError::new(401, "wrong password", ""));
             }
@@ -529,6 +535,21 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {
                 .serve_connection(TokioIo::new(stream), svc)
                 .await;
         });
+    }
+}
+
+/// Failed logins are counted per IPv4 address and per IPv6 /64 (one host usually holds a
+/// whole /64, so per-address counting would let it rotate addresses forever).
+fn lockout_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
     }
 }
 

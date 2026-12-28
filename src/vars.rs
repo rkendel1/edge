@@ -29,30 +29,73 @@ pub fn mapping_schema() -> Value {
 /// loader, interpreters, shells, search paths). A mapping may never set them: otherwise anyone
 /// who can write a reference could run code inside the application (security review H3).
 pub fn dangerous_env_name(n: &str) -> bool {
-    const PREFIXES: [&str; 6] = ["LD_", "DYLD_", "PYTHON", "PERL5", "PERL_", "RUBY"];
-    const EXACT: [&str; 17] = [
-        "NODE_OPTIONS",
-        "NODE_PATH",
-        "BASH_ENV",
+    // Prefixes: dynamic loaders, interpreters and runtimes that read code, options or trust
+    // settings from the environment.
+    const PREFIXES: [&str; 22] = [
+        "LD_",
+        "DYLD_",
+        "PYTHON",
+        "PERL",
+        "RUBY",
+        "GIT_",
+        "LUA_",
+        "NPM_CONFIG_",
+        "YARN_",
+        "SSL_",
+        "OPENSSL_",
+        "DOTNET_",
+        "CORECLR_",
+        "COMPLUS_",
+        "JAVA",
+        "_JAVA",
+        "JDK_",
+        "PHP",
+        "TCL",
+        "BASH_",
+        "GLIBC_",
+        "MALLOC_",
+    ];
+    const EXACT: [&str; 30] = [
         "ENV",
-        "BASH_FUNC",
-        "JAVA_TOOL_OPTIONS",
-        "_JAVA_OPTIONS",
-        "JDK_JAVA_OPTIONS",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "IFS",
         "PATH",
         "HOME",
         "SHELL",
-        "IFS",
+        "TMPDIR",
+        "CLASSPATH",
         "GCONV_PATH",
         "LOCPATH",
-        "MALLOC_CONF",
-        "PERLLIB",
-        "RUBYOPT",
+        "GOFLAGS",
+        "GOROOT",
+        "GOPATH",
+        "GOTOOLCHAIN",
+        "GOENV",
+        "GOPROXY",
+        "R_PROFILE",
+        "R_PROFILE_USER",
+        "R_ENVIRON",
+        "R_ENVIRON_USER",
+        "PAGER",
+        "EDITOR",
+        "VISUAL",
+        "LESSOPEN",
+        "LESSCLOSE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
     ];
     let u = n.to_ascii_uppercase();
+    // Node reads options, module paths, CA bundles and TLS switches from NODE_*; NODE_ENV is the
+    // ordinary exception. *_PROXY redirects outbound traffic. XDG_* relocates config.
+    let node = u.starts_with("NODE_") && u != "NODE_ENV";
     EXACT.contains(&u.as_str())
         || PREFIXES.iter().any(|p| u.starts_with(p))
-        || u.starts_with("BASH_FUNC_")
+        || node
+        || u.ends_with("_PROXY")
+        || u.starts_with("XDG_")
 }
 
 pub fn valid_var_name(n: &str) -> bool {

@@ -202,3 +202,92 @@ async fn only_websocket_upgrades_are_tunneled() {
         "h2c must not be forwarded as an upgrade: {h2c}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swapped_static_root_and_ui_rollback_cannot_expose_state() {
+    let dir = temp_dir("review-h2b");
+    let site = dir.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("hello.txt"), "public").unwrap();
+    let routes = format!(
+        "[[route]]\nname = \"site\"\ndomains = [\"site.test\"]\nroot = \"{}\"\ntls = \"off\"\nbrowse = true\n",
+        site.display()
+    );
+    let edge = Edge::configure(dir.clone(), "", &routes).spawn();
+    let state = dir.join("state");
+    std::fs::create_dir_all(state.join("certs")).unwrap();
+    std::fs::write(
+        state.join("certs/x.example.com.pem"),
+        "PRIVATE-KEY-SENTINEL",
+    )
+    .unwrap();
+    assert_eq!(
+        get(edge.http_port, "site.test", "/hello.txt").await.text(),
+        "public"
+    );
+    // Someone with write access to the served path swaps it for a link to Edge's state.
+    std::fs::rename(&site, dir.join("site.orig")).unwrap();
+    std::os::unix::fs::symlink(&state, &site).unwrap();
+    let r = get(edge.http_port, "site.test", "/certs/x.example.com.pem").await;
+    assert_eq!(r.status, 404, "{}", r.text());
+    assert!(!r.text().contains("SENTINEL"));
+    let r = get(edge.http_port, "site.test", "/certs/").await;
+    assert!(
+        !r.text().contains("x.example.com.pem"),
+        "no listing of Edge's state: {}",
+        r.text()
+    );
+    std::fs::remove_file(&site).unwrap();
+    std::fs::rename(dir.join("site.orig"), &site).unwrap();
+    // An archived version that served the state directory cannot be restored from the UI.
+    let hist = dir.join("history");
+    std::fs::create_dir_all(&hist).unwrap();
+    let bad = std::fs::read_to_string(&edge.config).unwrap().replace(
+        &format!("root = \"{}\"", site.display()),
+        &format!("root = \"{}\"", state.display()),
+    );
+    std::fs::write(hist.join("edge.toml.1000"), bad).unwrap();
+    let (c, t) = login(&edge).await;
+    let r = ui_call(
+        edge.ui_port,
+        "POST",
+        "/api/config/rollback",
+        &c,
+        &t,
+        Some(json!({"id": "1000"})),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert!(r.text().contains("refusing to serve"), "{}", r.text());
+}
+
+#[test]
+fn resolver_url_is_parsed_not_prefix_matched() {
+    let dir = temp_dir("review-m3b");
+    let key = dir.join("k");
+    std::fs::write(&key, "k").unwrap();
+    for (i, url) in [
+        "http://127.0.0.1@evil.example",
+        "http://127.evil.example",
+        "http://localhost.evil.example:80",
+        "ftp://127.0.0.1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let d = dir.join(i.to_string());
+        std::fs::create_dir_all(&d).unwrap();
+        let edge = Edge::configure(
+            d,
+            "",
+            &format!(
+                "\n[resolver]\nurl = \"{url}\"\napi_key_file = \"{}\"\n",
+                key.display()
+            ),
+        );
+        assert!(
+            !edge.cli(&["validate"]).status.success(),
+            "{url} must be refused"
+        );
+    }
+}
