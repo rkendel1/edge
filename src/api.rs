@@ -255,8 +255,12 @@ fn route_view(app: &App, r: &Route, cfg: &Config, certs: &[Value]) -> Value {
             .collect(),
         _ => r.upstreams.iter().map(|u| json!({"url": u, "healthy": Value::Null})).collect(),
     };
+    // Redirects and fixed responses have no backend to be unhealthy.
+    let fixed = !r.redirect.is_empty() || r.respond != 0;
     let health = if r.disabled {
         "disabled"
+    } else if fixed {
+        "healthy"
     } else if r.is_static() {
         if std::path::Path::new(&r.root).is_dir() {
             "healthy"
@@ -305,8 +309,8 @@ fn route_view(app: &App, r: &Route, cfg: &Config, certs: &[Value]) -> Value {
         .unwrap_or(0);
     json!({
         "name": r.name, "enabled": !r.disabled, "domains": r.domains, "path": r.path, "strip_path": r.strip_path,
-        "kind": if r.is_static() { "static" } else { "proxy" },
-        "targets": if r.is_static() { vec![r.root.clone()] } else { r.upstreams.clone() },
+        "kind": if !r.redirect.is_empty() { "redirect" } else if r.respond != 0 { "respond" } else if r.is_static() { "static" } else { "proxy" },
+        "targets": if fixed { vec![r.target_display()] } else if r.is_static() { vec![r.root.clone()] } else { r.upstreams.clone() },
         "spa": r.spa, "browse": r.browse, "health_path": r.health_path, "tls": r.tls.to_string(),
         "urls": route_urls(r, cfg), "upstreams": upstreams, "health": health, "https": https,
         "certs": route_certs, "last_check": last_check,
@@ -418,6 +422,12 @@ async fn test_route(app: &Arc<App>, name: &str) -> Result<Value, ApiError> {
         .route(name)
         .cloned()
         .ok_or_else(|| ApiError::not_found(name))?;
+    if !r.redirect.is_empty() || r.respond != 0 {
+        return ok_v(json!({"route": name, "results": [{
+            "target": r.target_display(), "ok": true,
+            "detail": "answered by edge itself; there is no backend to test",
+        }]}));
+    }
     if r.is_static() {
         let root = PathBuf::from(&r.root);
         let index = root.join("index.html");

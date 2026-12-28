@@ -229,6 +229,8 @@ async fn account(cfg: &Config) -> Result<Account, String> {
 /// Removes challenge responses when the issuance attempt ends, however it ends.
 struct ChallengeCleanup<'a> {
     app: &'a App,
+    /// DNS records, removed explicitly by `remove_records` (deletion is asynchronous).
+    records: Vec<crate::dns::Record>,
     tokens: Vec<String>,
     alpn_domains: Vec<String>,
 }
@@ -273,19 +275,50 @@ fn alpn_challenge_cert(
     Ok(ck)
 }
 
+async fn remove_records(dns: Option<&crate::dns::Cloudflare>, cleanup: &mut ChallengeCleanup<'_>) {
+    let Some(dns) = dns else { return };
+    for r in cleanup.records.drain(..) {
+        if let Err(e) = dns.delete(&r).await {
+            crate::ev!(
+                Warn,
+                "cert",
+                None,
+                "could not delete a DNS challenge record: {e}"
+            );
+        }
+    }
+}
+
 async fn issue(
     app: &App,
     acct: &Account,
     domain: &str,
     challenge: ChallengeType,
+    dns: Option<&crate::dns::Cloudflare>,
+    propagation: Duration,
 ) -> Result<(String, String), instant_acme::Error> {
-    let ids = [Identifier::Dns(domain.to_string())];
-    let mut order = acct.new_order(&NewOrder::new(&ids)).await?;
     let mut cleanup = ChallengeCleanup {
         app,
+        records: Vec::new(),
         tokens: Vec::new(),
         alpn_domains: Vec::new(),
     };
+    let result = order_certificate(acct, domain, challenge, dns, propagation, &mut cleanup).await;
+    remove_records(dns, &mut cleanup).await;
+    result
+}
+
+async fn order_certificate(
+    acct: &Account,
+    domain: &str,
+    challenge: ChallengeType,
+    dns: Option<&crate::dns::Cloudflare>,
+    propagation: Duration,
+    cleanup: &mut ChallengeCleanup<'_>,
+) -> Result<(String, String), instant_acme::Error> {
+    let app = cleanup.app;
+    let ids = [Identifier::Dns(domain.to_string())];
+    let mut order = acct.new_order(&NewOrder::new(&ids)).await?;
     {
         let mut auths = order.authorizations();
         while let Some(a) = auths.next().await {
@@ -319,7 +352,19 @@ async fn issue(
                     app.certs.set_challenge(domain, ck);
                     cleanup.alpn_domains.push(domain.to_string());
                 }
-                _ => unreachable!("only http-01 and tls-alpn-01 are used"),
+                ChallengeType::Dns01 => {
+                    let dns = dns.ok_or_else(|| {
+                        instant_acme::Error::Other("dns-01 needs [server] dns_provider".into())
+                    })?;
+                    let base = domain.strip_prefix("*.").unwrap_or(domain);
+                    let record = dns
+                        .set_txt(base, &ka.dns_value())
+                        .await
+                        .map_err(|e| instant_acme::Error::Other(e.into()))?;
+                    cleanup.records.push(record);
+                    tokio::time::sleep(propagation).await;
+                }
+                _ => unreachable!("only http-01, tls-alpn-01 and dns-01 are used"),
             }
             ch.set_ready().await?;
         }
@@ -343,7 +388,6 @@ async fn issue(
             format!("order is {status:?}: {}", detail.join("; ")).into(),
         ));
     }
-    drop(cleanup);
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| instant_acme::Error::Other(e.into()))?;
     let mut params = rcgen::CertificateParams::new(vec![domain.to_string()])
@@ -437,6 +481,8 @@ async fn run_once(app: &App) -> u64 {
             }
         }
         let challenge = match s.acme_challenge.as_str() {
+            _ if domain.starts_with("*.") => ChallengeType::Dns01,
+            "dns-01" => ChallengeType::Dns01,
             "http-01" => ChallengeType::Http01,
             "tls-alpn-01" => ChallengeType::TlsAlpn01,
             _ if st.failures % 2 == 1 => ChallengeType::TlsAlpn01,
@@ -444,6 +490,7 @@ async fn run_once(app: &App) -> u64 {
         };
         let ch_name = match challenge {
             ChallengeType::TlsAlpn01 => "tls-alpn-01",
+            ChallengeType::Dns01 => "dns-01",
             _ => "http-01",
         };
         crate::ev!(
@@ -459,7 +506,18 @@ async fn run_once(app: &App) -> u64 {
         );
         st.last_attempt = now;
         st.last_challenge = ch_name.into();
-        let result = issue(app, acct.as_ref().unwrap(), &domain, challenge).await;
+        let dns = match challenge {
+            ChallengeType::Dns01 => Some(crate::dns::Cloudflare::new(&s.dns_api_token_file)),
+            _ => None,
+        };
+        let propagation = Duration::from_secs(s.dns_propagation_secs.unwrap_or(30));
+        let result = match dns.transpose() {
+            Ok(dns) => {
+                let acct = acct.as_ref().unwrap();
+                issue(app, acct, &domain, challenge, dns.as_ref(), propagation).await
+            }
+            Err(e) => Err(instant_acme::Error::Other(e.into())),
+        };
         match result
             .map_err(|e| (is_rate_limited(&e), e.to_string()))
             .and_then(|(key, chain)| {

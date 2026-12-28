@@ -446,3 +446,128 @@ async fn switching_acme_directory_replaces_certificates_now() {
         edge.logs()
     );
 }
+
+/// The three Cloudflare API calls edge makes, publishing records into challtestsrv.
+async fn fake_cloudflare(dns_api: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Read one request: headers, then content-length bytes.
+                let (head, body) = loop {
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(str::trim)
+                                    .and_then(|v| v.parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            break (head.to_string(), body.to_string());
+                        }
+                    }
+                };
+                let line = head.lines().next().unwrap_or("").to_string();
+                assert!(head.contains("Bearer test-token"), "{head}");
+                log.lock().unwrap().push(line.clone());
+                let result = if line.starts_with("GET /zones?name=example.org ") {
+                    serde_json::json!([{"id": "z1"}])
+                } else if line.starts_with("GET /zones") {
+                    serde_json::json!([])
+                } else if line.starts_with("POST /zones/z1/dns_records ") {
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let set = serde_json::json!({
+                        "host": format!("{}.", v["name"].as_str().unwrap()),
+                        "value": v["content"],
+                    })
+                    .to_string();
+                    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", dns_api))
+                        .await
+                        .unwrap();
+                    let req = format!(
+                        "POST /set-txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{set}",
+                        set.len()
+                    );
+                    c.write_all(req.as_bytes()).await.unwrap();
+                    let mut out = Vec::new();
+                    c.read_to_end(&mut out).await.unwrap();
+                    serde_json::json!({"id": "r1"})
+                } else {
+                    serde_json::json!({"id": "r1"})
+                };
+                let body = serde_json::json!({"success": true, "result": result}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (port, calls)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dns01_issues_a_wildcard_and_removes_the_record() {
+    let up = upstream("a").await;
+    let mut edge = Edge::configure(temp_dir("acme-dns"), "", "");
+    let Some(pebble) = start_pebble("dns", edge.http_port, edge.https_port) else {
+        skip_or_fail("dns01_issues_a_wildcard_and_removes_the_record");
+        return;
+    };
+    let (api, calls) = fake_cloudflare(pebble.dns_api).await;
+    let token = edge.dir.join("cf-token");
+    write_file(&token, b"test-token\n");
+    let domain = "*.wild.example.org";
+    edge.write_config(
+        &pebble.server_config(
+            "auto",
+            &format!(
+                "dns_provider = \"cloudflare\"\ndns_api_token_file = \"{}\"\ndns_propagation_secs = 0",
+                token.display()
+            ),
+        ),
+        &route(domain, up),
+    );
+    edge.env.push((
+        "EDGE_CLOUDFLARE_API_URL".into(),
+        format!("http://127.0.0.1:{api}"),
+    ));
+    edge = edge.spawn();
+    wait_for_cert(&edge, &pebble, domain);
+    let root = pebble.issuing_root();
+    let (_, status, _, _) = tls_get(
+        edge.https_port,
+        "tenant.wild.example.org",
+        client_config(&[&root], &[]),
+        "/id",
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        wait_until(Duration::from_secs(5), || calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("DELETE /zones/z1/dns_records/r1"))),
+        "record not removed: {:?}",
+        calls.lock().unwrap()
+    );
+}

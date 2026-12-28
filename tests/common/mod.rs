@@ -63,6 +63,8 @@ pub struct Edge {
     pub ui_port: u16,
     pub child: Option<Child>,
     pub log: PathBuf,
+    /// Extra environment for the server process.
+    pub env: Vec<(String, String)>,
 }
 
 impl Edge {
@@ -82,6 +84,7 @@ impl Edge {
             https_port: free_port(),
             ui_port: free_port(),
             child: None,
+            env: Vec::new(),
         };
         e.write_config(extra_server, routes);
         e
@@ -113,6 +116,7 @@ impl Edge {
                 .args(["--config", self.config.to_str().unwrap(), "run"])
                 .stdout(Stdio::null())
                 .stderr(log)
+                .envs(self.env.iter().map(|(k, v)| (k, v)))
                 .spawn()
                 .expect("spawn edge");
             self.child = Some(child);

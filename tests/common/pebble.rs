@@ -9,6 +9,8 @@ pub struct Pebble {
     children: Vec<Child>,
     directory: String,
     management: u16,
+    /// challtestsrv's management API (sets DNS records).
+    pub dns_api: u16,
     minica: PathBuf,
     dir: PathBuf,
 }
@@ -126,10 +128,12 @@ pub fn start_pebble(tag: &str, http_port: u16, tls_port: u16) -> Option<Pebble> 
     );
     wait_port(acme);
     wait_port(mgmt);
+    wait_port(chall_mgmt);
     Some(Pebble {
         children,
         directory: format!("https://127.0.0.1:{acme}/dir"),
         management: mgmt,
+        dns_api: chall_mgmt,
         minica: certs.join("pebble.minica.pem"),
         dir,
     })

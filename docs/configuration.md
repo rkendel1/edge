@@ -54,7 +54,10 @@ upstreams = ["http://127.0.0.1:9000"]
 | `acme_email` | none | ACME account contact. |
 | `acme_directory` | Let's Encrypt production | ACME directory URL. Staging is `https://acme-staging-v02.api.letsencrypt.org/directory`. |
 | `acme_ca_root` | none | Extra PEM root trusted for the ACME server (only for private or test CAs). |
-| `acme_challenge` | `auto` | `auto` tries HTTP-01 first and alternates with TLS-ALPN-01 on failures. `http-01` or `tls-alpn-01` forces one. |
+| `acme_challenge` | `auto` | `auto` tries HTTP-01 first and alternates with TLS-ALPN-01 on failures. `http-01`, `tls-alpn-01` or `dns-01` forces one. Wildcard names always use DNS-01. |
+| `dns_provider` | none | `cloudflare`. Enables DNS-01, and with it `tls = "auto"` for wildcard domains. |
+| `dns_api_token_file` | none | File holding a Cloudflare API token with Zone:Read and DNS:Edit (mode 0600, owned by `edge`). |
+| `dns_propagation_secs` | 30 | Wait between creating the challenge record and asking the CA to check it. |
 | `renew_before_days` | 30 | Renew this many days before expiry. |
 | `cert_check_interval_secs` | 3600 | How often renewal is checked. Retries after failures follow their own backoff. |
 | `access_log` | false | Log one line per request. |
@@ -90,7 +93,12 @@ Connects the Variables feature to an @appport/resolver instance. Omit it and not
 | `domains` | Host names. An empty list means any host, which is only allowed with `tls = "off"`. `*.example.com` matches exactly one label (`a.example.com`, not `a.b.example.com` or `example.com`). |
 | `path` | Path prefix, default `/`. `/api` matches `/api` and `/api/...` but not `/apix`. |
 | `strip_path` | Remove `path` before proxying or looking up files. |
-| `upstreams` | List of `http://host:port` or `https://host[:port]`. Use either this or `root`. |
+| `upstreams` | List of `http://host:port` or `https://host[:port]`. A route has exactly one of `upstreams`, `root`, `redirect` or `respond`. |
+| `redirect` | Answer with a redirect. `{uri}` becomes the request path and query: `redirect = "https://example.com{uri}"`. |
+| `redirect_status` | 301, 302, 303, 307 or 308 (default). |
+| `respond` | Answer with this status and nothing else, e.g. `respond = 404` to block a path. These routes match their path regardless of letter case. |
+| `max_body_bytes` | Proxy routes: larger request bodies get 413. 0 (default) is unlimited. |
+| `compress` | Proxy routes: gzip compressible responses for clients that accept it. Off by default. |
 | `health_path` | Active HTTP health check (`GET`, status below 400 is healthy). Without it, a TCP connect check runs. |
 | `root` | Directory to serve static files from. |
 | `spa` | Unknown paths serve `root/index.html`. |
@@ -104,10 +112,22 @@ Connects the Variables feature to an @appport/resolver instance. Omit it and not
 
 **Route selection.** An exact host beats a wildcard, which beats any-host. Among those, the longest matching path prefix wins.
 
+**Path normalization.** Before choosing a route, edge resolves `.` and `..` segments (also percent-encoded) and merges repeated slashes; that cleaned path is what the upstream receives. Matching additionally percent-decodes, so `/%61dmin` cannot slip past a route on `/admin`.
+
+**Blocking a path.** Add a second route for the same host:
+
+```toml
+[[route]]
+name = "block-admin"
+domains = ["example.com"]
+path = "/admin"
+respond = 404
+```
+
 **Validation.** It rejects:
 
 - duplicate names and duplicate host+path pairs
-- `tls = "auto"` on names a public CA can't validate (IPs, `localhost`, `.local`, `.internal`, `.test`, wildcards)
+- `tls = "auto"` on names a public CA can't validate (IPs, `localhost`, `.local`, `.internal`, `.test`, and wildcards without `dns_provider`)
 - a host served with TLS in one route and as plain HTTP in another
 
 ## Reverse proxy behavior

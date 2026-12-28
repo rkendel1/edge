@@ -4,7 +4,9 @@ mod api;
 mod backup;
 mod certs;
 mod cli;
+mod compress;
 mod config;
+mod dns;
 mod doctor;
 mod files;
 mod http_util;
@@ -15,6 +17,7 @@ mod proxy;
 mod resolver;
 mod server;
 mod ui;
+mod urlpath;
 mod util;
 mod vars;
 

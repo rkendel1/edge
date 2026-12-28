@@ -1123,7 +1123,7 @@ pub fn preflight(store: &ConfigStore, external: bool) -> Report {
             );
         } else {
             let addrs: Vec<String> = block_on(async {
-                tokio::net::lookup_host(format!("{d}:443"))
+                tokio::net::lookup_host(format!("{}:443", d.replacen('*', "edge-check", 1)))
                     .await
                     .map(|i| i.map(|a| a.ip().to_string()).collect())
                     .unwrap_or_default()

@@ -3,7 +3,7 @@
 
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::{Body as _, Incoming};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -210,6 +210,17 @@ pub struct ProxyCtx<'a> {
     pub strip_prefix: Option<&'a str>,
     pub request_headers: &'a [(HeaderName, HeaderValue)],
     pub upstream_timeout: Duration,
+    /// 0 = unlimited.
+    pub max_body_bytes: u64,
+}
+
+fn too_large() -> Response<Body> {
+    text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+}
+
+/// Whether an upstream request failed because the client body passed the limit.
+fn over_limit(e: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(e), |e| e.source()).any(|e| e.is::<LengthLimitError>())
 }
 
 fn upstream_uri(up: &Upstream, path_and_query: &str) -> Result<Uri, http::Error> {
@@ -233,17 +244,18 @@ pub async fn forward(ctx: ProxyCtx<'_>, mut req: Request<Incoming>) -> Response<
         .or_else(|| parts.uri.authority().map(|a| a.to_string()))
         .unwrap_or_default();
 
-    let mut path = parts.uri.path().to_string();
-    if let Some(prefix) = ctx.strip_prefix {
-        let prefix = prefix.trim_end_matches('/');
-        if let Some(rest) = path.strip_prefix(prefix) {
-            path = if rest.starts_with('/') {
-                rest.to_string()
-            } else {
-                format!("/{rest}")
-            };
-        }
+    if ctx.max_body_bytes > 0
+        && body
+            .size_hint()
+            .exact()
+            .is_some_and(|n| n > ctx.max_body_bytes)
+    {
+        return too_large();
     }
+    let path = match ctx.strip_prefix {
+        Some(prefix) => crate::urlpath::strip_prefix(parts.uri.path(), prefix),
+        None => parts.uri.path().to_string(),
+    };
     let path_and_query = match parts.uri.query() {
         Some(q) => format!("{path}?{q}"),
         None => path,
@@ -273,10 +285,12 @@ pub async fn forward(ctx: ProxyCtx<'_>, mut req: Request<Incoming>) -> Response<
 
     // Bodiless requests can be retried on another upstream after a connection failure.
     let retryable = body.is_end_stream() && upgrade.is_none();
-    let mut body = Some(
+    let mut body = Some(if ctx.max_body_bytes > 0 {
+        Limited::new(body, ctx.max_body_bytes as usize).boxed()
+    } else {
         body.map_err(|e| Box::new(e) as crate::http_util::BoxError)
-            .boxed(),
-    );
+            .boxed()
+    });
     let candidates = ctx.pool.order();
     let mut last_err = String::from("no upstreams");
     for up in candidates.iter() {
@@ -307,6 +321,7 @@ pub async fn forward(ctx: ProxyCtx<'_>, mut req: Request<Incoming>) -> Response<
                 );
                 return text_response(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
             }
+            Ok(Err(e)) if over_limit(&e) => return too_large(),
             Ok(Err(e)) => {
                 let msg = error_chain(&e);
                 if e.is_connect() {
