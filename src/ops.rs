@@ -48,9 +48,11 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=40
 LimitNOFILE=1048576
-DynamicUser=yes
+User=edge
+Group=edge
 StateDirectory=edge
 StateDirectoryMode=0700
+ReadWritePaths=/etc/edge /var/lib/edge
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
@@ -93,6 +95,107 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
 fn copy_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
     let data = std::fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
     util::atomic_write(dst, &data, mode).map_err(|e| format!("cannot write {}: {e}", dst.display()))
+}
+
+/// Root-run oneshot helper so the (unprivileged, sandboxed) server can request an
+/// upgrade or rollback from the UI without ever being able to write its own binary.
+pub const UPGRADE_PATH_UNIT: &str = "\
+[Unit]
+Description=edge upgrade requests from the management UI
+
+[Path]
+PathExists=/var/lib/edge/upgrade-request.json
+Unit=edge-upgrade.service
+
+[Install]
+WantedBy=multi-user.target
+";
+
+pub const UPGRADE_SERVICE_UNIT: &str = "\
+[Unit]
+Description=edge upgrade/rollback (requested from the management UI)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/edge --config /etc/edge/edge.toml upgrade --from-request /var/lib/edge/upgrade-request.json
+";
+
+const SERVICE_USER: &str = "edge";
+
+fn user_ids(name: &str) -> Option<(u32, u32)> {
+    let out = Command::new("id").args(["-u", name]).output().ok()?;
+    let uid = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    let out = Command::new("id").args(["-g", name]).output().ok()?;
+    let gid = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some((uid, gid))
+}
+
+fn ensure_service_user() -> Result<(u32, u32), String> {
+    if let Some(ids) = user_ids(SERVICE_USER) {
+        return Ok(ids);
+    }
+    let nologin = ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("/bin/false");
+    let st = Command::new("useradd")
+        .args([
+            "--system",
+            "--user-group",
+            "--no-create-home",
+            "--home-dir",
+            "/var/lib/edge",
+            "--shell",
+            nologin,
+            SERVICE_USER,
+        ])
+        .status()
+        .map_err(|e| format!("cannot run useradd: {e}"))?;
+    if !st.success() {
+        return Err(
+            "useradd failed; create a system user named `edge` and run install again".into(),
+        );
+    }
+    println!("Created system user   {SERVICE_USER}");
+    user_ids(SERVICE_USER).ok_or_else(|| "user edge was not created".into())
+}
+
+/// Recursively give `path` to the service user (config and state must be writable by it).
+fn chown_tree(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    std::os::unix::fs::lchown(path, Some(uid), Some(gid))
+        .map_err(|e| format!("chown {}: {e}", path.display()))?;
+    if path.is_dir() && !path.is_symlink() {
+        for e in std::fs::read_dir(path)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            chown_tree(&e.path(), uid, gid)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn upgrade_helper_installed() -> bool {
+    Path::new("/etc/systemd/system/edge-upgrade.path").exists()
+}
+
+fn write_unit(path: &Path, content: &str) -> Result<bool, String> {
+    let existing = std::fs::read_to_string(path).ok();
+    if existing.as_deref() == Some(content) {
+        return Ok(false);
+    }
+    util::ensure_dir(path.parent().unwrap(), 0o755).map_err(|e| e.to_string())?;
+    util::atomic_write(path, content.as_bytes(), 0o644).map_err(|e| e.to_string())?;
+    println!(
+        "{} {}",
+        if existing.is_some() {
+            "Updated unit         "
+        } else {
+            "Wrote unit           "
+        },
+        path.display()
+    );
+    Ok(true)
 }
 
 pub fn install(args: &Args, store: &ConfigStore) -> Result<(), String> {
@@ -138,18 +241,24 @@ pub fn install(args: &Args, store: &ConfigStore) -> Result<(), String> {
     }
 
     let existing_unit = std::fs::read_to_string(&unit).ok();
-    if existing_unit.as_deref() != Some(SYSTEMD_UNIT) {
-        util::ensure_dir(unit.parent().unwrap(), 0o755).map_err(|e| e.to_string())?;
-        util::atomic_write(&unit, SYSTEMD_UNIT.as_bytes(), 0o644).map_err(|e| e.to_string())?;
-        println!(
-            "{} systemd unit  {}",
-            if existing_unit.is_some() {
-                "Updated"
-            } else {
-                "Wrote  "
-            },
-            unit.display()
-        );
+    write_unit(&unit, SYSTEMD_UNIT)?;
+    write_unit(
+        &root.join("etc/systemd/system/edge-upgrade.path"),
+        UPGRADE_PATH_UNIT,
+    )?;
+    write_unit(
+        &root.join("etc/systemd/system/edge-upgrade.service"),
+        UPGRADE_SERVICE_UNIT,
+    )?;
+
+    if real {
+        // The service runs as the unprivileged `edge` user, which must own its config
+        // (UI changes are saved by the server) and state (certificates, account).
+        let (uid, gid) = ensure_service_user()?;
+        let state = conf_store.load()?.state_dir();
+        util::ensure_dir(&state, 0o700).map_err(|e| e.to_string())?;
+        chown_tree(conf.parent().unwrap(), uid, gid)?;
+        chown_tree(&state, uid, gid)?;
     }
 
     if !has_systemd(&root) {
@@ -168,6 +277,7 @@ pub fn install(args: &Args, store: &ConfigStore) -> Result<(), String> {
         println!("Enabled edge.service (not started).");
         return Ok(());
     }
+    systemctl(&["enable", "--now", "edge-upgrade.path"])?;
     systemctl(&["enable", "--now", "edge"])?;
     if existing_unit.is_some() {
         systemctl(&["restart", "edge"])?;
@@ -192,7 +302,8 @@ fn wait_for_version(cfg: &Config, version: Option<&str>, timeout: Duration) -> R
         if let Ok((_, v)) = rt.block_on(crate::admin::call(
             &cfg.admin_socket(),
             Method::GET,
-            "/status",
+            "/api/status",
+            None,
         )) {
             match version {
                 Some(want) if v["version"].as_str() != Some(want) => {}
@@ -435,4 +546,160 @@ pub fn rollback(args: &Args, store: &ConfigStore) -> Result<(), String> {
     wait_for_version(&cfg, Some(&target), Duration::from_secs(20))?;
     println!("edge {target} is running.");
     Ok(())
+}
+
+// ---------- update checks and UI-requested upgrades ----------
+
+/// Parse "1.2.3" (optionally "v1.2.3") into numbers.
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-'])
+        .map(|p| p.parse::<u64>());
+    Some((it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?))
+}
+
+pub fn version_newer(candidate: &str, current: &str) -> bool {
+    matches!((parse_version(candidate), parse_version(current)), (Some(a), Some(b)) if a > b)
+}
+
+/// Latest release version, from the `<release_url>/latest` redirect (GitHub-style).
+pub async fn check_latest(cfg: &Config) -> Result<String, crate::manage::ApiError> {
+    use crate::manage::ApiError;
+    let base = if cfg.server.release_url.is_empty() {
+        DEFAULT_RELEASE_URL
+    } else {
+        cfg.server.release_url.as_str()
+    };
+    let url = format!("{}/latest", base.trim_end_matches('/'));
+    let client = crate::proxy::build_client(Duration::from_secs(10));
+    let req = http::Request::get(&url)
+        .header(
+            http::header::USER_AGENT,
+            format!("edge/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .body(crate::http_util::empty())
+        .map_err(|e| ApiError::bad(e.to_string(), ""))?;
+    let resp = tokio::time::timeout(Duration::from_secs(15), client.request(req))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                502,
+                format!("timed out contacting {url}"),
+                "Check outbound HTTPS access from this server.",
+            )
+        })?
+        .map_err(|e| {
+            ApiError::new(
+                502,
+                format!("cannot contact {url}: {e}"),
+                "Check outbound HTTPS access from this server.",
+            )
+        })?;
+    let loc = resp
+        .headers()
+        .get(http::header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .unwrap_or("");
+    let tag = loc.rsplit('/').next().unwrap_or("");
+    if parse_version(tag).is_none() {
+        return Err(ApiError::new(
+            502,
+            format!(
+                "{url} did not point to a release (status {})",
+                resp.status()
+            ),
+            "No release may be published yet.",
+        ));
+    }
+    Ok(tag.trim_start_matches('v').to_string())
+}
+
+/// Queue an upgrade/rollback for the root helper unit.
+pub fn request_upgrade(
+    cfg: &Config,
+    action: &str,
+    version: Option<&str>,
+    actor: &str,
+) -> Result<String, crate::manage::ApiError> {
+    use crate::manage::ApiError;
+    if !upgrade_helper_installed() {
+        return Err(ApiError::new(
+            409,
+            "in-UI upgrades are not available on this host",
+            format!(
+                "Run `sudo edge {action}` on the server, or re-run `sudo edge install` to add the upgrade helper (systemd)."
+            ),
+        ));
+    }
+    let path = cfg.state_dir().join("upgrade-request.json");
+    if path.exists() {
+        return Err(ApiError::new(
+            409,
+            "an upgrade or rollback is already in progress",
+            "Wait for it to finish (see System).",
+        ));
+    }
+    if let Some(v) = version {
+        if parse_version(v).is_none() {
+            return Err(ApiError::bad(
+                format!("invalid version {v:?}"),
+                "Use a version like 1.2.3.",
+            ));
+        }
+    }
+    let req = serde_json::json!({"action": action, "version": version, "actor": actor, "requested_at": util::unix_now()});
+    util::atomic_write(&path, req.to_string().as_bytes(), 0o600)
+        .map_err(|e| ApiError::new(500, format!("cannot write upgrade request: {e}"), ""))?;
+    Ok(format!(
+        "{action} requested; edge restarts when it completes"
+    ))
+}
+
+/// Executed by edge-upgrade.service (as root): perform the queued request, record the result.
+pub fn run_request(path: &Path, store: &ConfigStore) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let _ = std::fs::remove_file(path);
+    let req: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("bad request file: {e}"))?;
+    let action = req["action"].as_str().unwrap_or("");
+    let mut flags = Vec::new();
+    if let Some(v) = req["version"].as_str() {
+        flags.push(("version".to_string(), v.to_string()));
+    }
+    let args = Args { pos: vec![], flags };
+    let result = match action {
+        "upgrade" => upgrade(&args, store),
+        "rollback" => rollback(&args, store),
+        other => Err(format!("unknown action {other:?}")),
+    };
+    let rec = serde_json::json!({
+        "action": action, "ok": result.is_ok(), "actor": req["actor"], "finished_at": util::unix_now(),
+        "message": match &result { Ok(()) => format!("{action} completed; running {}", current_version_on_disk()), Err(e) => e.clone() },
+    });
+    let out = path.with_file_name("upgrade-result.json");
+    util::atomic_write(&out, rec.to_string().as_bytes(), 0o600).map_err(|e| e.to_string())?;
+    result
+}
+
+fn current_version_on_disk() -> String {
+    exe_paths()
+        .ok()
+        .and_then(|(exe, _, _)| probe_version(&exe).ok())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert!(version_newer("0.2.0", "0.1.9"));
+        assert!(version_newer("v1.0.0", "0.9.9"));
+        assert!(!version_newer("0.1.0", "0.1.0"));
+        assert!(!version_newer("garbage", "0.1.0"));
+    }
 }

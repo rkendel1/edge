@@ -90,6 +90,7 @@ impl Runtime {
         let routes = config
             .routes
             .iter()
+            .filter(|r| !r.disabled)
             .map(|r| {
                 let hosts = if r.domains.is_empty() {
                     vec![HostMatch::Any]
@@ -173,6 +174,71 @@ pub struct App {
     pub cert_status: Mutex<HashMap<String, crate::acme::DomainStatus>>,
     pub requests: AtomicU64,
     pub listen: (SocketAddr, SocketAddr),
+    pub ui_addr: Option<SocketAddr>,
+    pub ui: crate::ui::UiState,
+    pub metrics: Mutex<Metrics>,
+    pub connections: std::sync::atomic::AtomicI64,
+}
+
+/// Process resource usage, sampled every 2 seconds from /proc (Linux); None elsewhere.
+#[derive(Clone, Default, Debug)]
+pub struct Metrics {
+    pub cpu_percent: Option<f64>,
+    pub rss_bytes: Option<u64>,
+    pub threads: Option<u64>,
+    pub open_fds: Option<u64>,
+}
+
+async fn metrics_loop(app: Arc<App>) {
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    let ticks = || -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let rest = &s[s.rfind(')')? + 2..];
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+    };
+    let mut last = (ticks(), std::time::Instant::now());
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let t = ticks();
+        let now = std::time::Instant::now();
+        let cpu = match (last.0, t) {
+            (Some(a), Some(b)) => Some(
+                (b.saturating_sub(a)) as f64 / hz / now.duration_since(last.1).as_secs_f64()
+                    * 100.0,
+            ),
+            _ => None,
+        };
+        last = (t, now);
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |k: &str| {
+            status
+                .lines()
+                .find(|l| l.starts_with(k))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        };
+        let fds = std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|d| d.count() as u64);
+        *app.metrics.lock().unwrap() = Metrics {
+            cpu_percent: cpu,
+            rss_bytes: field("VmRSS:").map(|k| k * 1024),
+            threads: field("Threads:"),
+            open_fds: fds,
+        };
+    }
+}
+
+/// Decrements the active-connection gauge when a connection ends.
+struct ConnGuard(
+    Arc<App>,
+    #[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePermit>,
+);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Load manual certificates for a config. Any failure fails the whole load.
@@ -250,7 +316,11 @@ impl App {
             msg.push_str("; note: ");
             msg.push_str(&n);
         }
-        info!("{msg}");
+        crate::log::set_level(
+            crate::log::Level::parse(&self.runtime().config.server.log_level)
+                .unwrap_or(crate::log::Level::Info),
+        );
+        crate::ev!(Info, "config", None, "{msg}");
         Ok(msg)
     }
 
@@ -296,7 +366,12 @@ async fn handle(
     if !is_tls {
         if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
             if let Some(ka) = app.http01.lock().unwrap().get(token).cloned() {
-                info!("answered ACME HTTP-01 challenge for {host}");
+                crate::ev!(
+                    Info,
+                    "cert",
+                    None,
+                    "answered ACME HTTP-01 challenge for {host}"
+                );
                 return Response::builder()
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .body(full(ka))
@@ -305,6 +380,22 @@ async fn handle(
         }
     }
 
+    if !rt.config.server.ui_domain.is_empty() && host == rt.config.server.ui_domain {
+        if is_tls {
+            return crate::ui::handle(app.clone(), req, peer, true).await;
+        }
+        let port = app.https_port();
+        let authority = if port == 443 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        return Response::builder()
+            .status(StatusCode::PERMANENT_REDIRECT)
+            .header(header::LOCATION, format!("https://{authority}/"))
+            .body(empty())
+            .expect("valid response");
+    }
     let Some(route) = rt.find(&host, &path) else {
         return text_response(StatusCode::NOT_FOUND, "no route for this host and path");
     };
@@ -365,12 +456,14 @@ async fn handle(
         resp
     };
     if access_log {
-        info!(
-            "access {} {} {host} {path} -> {} route={}",
+        crate::ev!(
+            Info,
+            "access",
+            Some(&r.name),
+            "{} {} {host}{path} {}",
             peer.ip(),
             method,
-            resp.status().as_u16(),
-            r.name
+            resp.status().as_u16()
         );
     }
     resp
@@ -445,6 +538,30 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
     let registry = UpstreamRegistry::default();
     let client = proxy::build_client(Duration::from_secs(cfg.server.connect_timeout_secs));
     let shutdown_timeout = Duration::from_secs(cfg.server.shutdown_timeout_secs);
+    crate::log::set_level(
+        crate::log::Level::parse(&cfg.server.log_level).unwrap_or(crate::log::Level::Info),
+    );
+    let conn_limit = (cfg.server.max_connections > 0).then(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            cfg.server.max_connections as usize,
+        ))
+    });
+    // The management UI is optional: if its port is busy the server still runs.
+    let ui_listener = if cfg.server.ui_listen.is_empty() {
+        None
+    } else {
+        match TcpListener::bind(&cfg.server.ui_listen).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                error!(
+                    "management UI disabled: cannot listen on {}: {e}",
+                    cfg.server.ui_listen
+                );
+                None
+            }
+        }
+    };
+    let ui_addr = ui_listener.as_ref().and_then(|l| l.local_addr().ok());
     let rt = Runtime::build(cfg, &registry, 1);
     let app = Arc::new(App {
         store,
@@ -459,6 +576,10 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
         cert_status: Mutex::new(HashMap::new()),
         requests: AtomicU64::new(0),
         listen: (http_addr, https_addr),
+        ui_addr,
+        ui: crate::ui::UiState::default(),
+        metrics: Mutex::new(Metrics::default()),
+        connections: std::sync::atomic::AtomicI64::new(0),
     });
     info!(
         "edge {VERSION} listening on http {http_addr}, https {https_addr}; config {}; {} routes",
@@ -468,6 +589,39 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
 
     let admin = crate::admin::start(app.clone()).await?;
     tokio::spawn(health_loop(app.clone()));
+    tokio::spawn(metrics_loop(app.clone()));
+    if let Some(l) = ui_listener {
+        info!(
+            "management UI on http://{} (log in with `edge ui`)",
+            ui_addr.unwrap()
+        );
+        tokio::spawn(crate::ui::serve(app.clone(), l));
+    }
+    let admit = {
+        let app = app.clone();
+        let limit = conn_limit.clone();
+        let warned = Arc::new(AtomicU64::new(0));
+        move || -> Option<ConnGuard> {
+            let permit = match &limit {
+                None => None,
+                Some(sem) => match sem.clone().try_acquire_owned() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        let now = crate::util::unix_now();
+                        if warned.swap(now, Ordering::Relaxed) != now {
+                            warn!(
+                                "max_connections ({}) reached; refusing new connections",
+                                app.runtime().config.server.max_connections
+                            );
+                        }
+                        return None;
+                    }
+                },
+            };
+            app.connections.fetch_add(1, Ordering::Relaxed);
+            Some(ConnGuard(app.clone(), permit))
+        }
+    };
     tokio::spawn(crate::acme::manager(app.clone()));
 
     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(certs));
@@ -493,15 +647,17 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
         tokio::select! {
             r = http_l.accept() => {
                 let Ok((stream, peer)) = r else { continue };
+                let Some(guard) = admit() else { continue };
                 let _ = stream.set_nodelay(true);
                 let app = app.clone();
                 let svc = service_fn(move |req| { let app = app.clone(); async move { Ok::<_, std::convert::Infallible>(handle(app, req, peer, false).await) } });
                 let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).into_owned();
                 let fut = graceful.watch(conn);
-                tokio::spawn(async move { let _ = fut.await; });
+                tokio::spawn(async move { let _ = fut.await; drop(guard); });
             }
             r = https_l.accept() => {
                 let Ok((stream, peer)) = r else { continue };
+                let Some(guard) = admit() else { continue };
                 let _ = stream.set_nodelay(true);
                 let app = app.clone();
                 let acceptor = acceptor.clone();
@@ -518,6 +674,7 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
                     let svc = service_fn(move |req| { let app = app.clone(); async move { Ok::<_, std::convert::Infallible>(handle(app, req, peer, true).await) } });
                     let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), svc).into_owned();
                     let _ = watcher.watch(conn).await;
+                    drop(guard);
                 });
             }
             _ = sighup.recv() => {

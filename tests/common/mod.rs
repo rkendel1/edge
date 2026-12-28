@@ -47,6 +47,7 @@ pub struct Edge {
     pub config: PathBuf,
     pub http_port: u16,
     pub https_port: u16,
+    pub ui_port: u16,
     pub child: Option<Child>,
     pub log: PathBuf,
 }
@@ -66,6 +67,7 @@ impl Edge {
             dir,
             http_port: free_port(),
             https_port: free_port(),
+            ui_port: free_port(),
             child: None,
         };
         e.write_config(extra_server, routes);
@@ -75,9 +77,10 @@ impl Edge {
     /// Rewrite the config file (test ports and state dir are always kept).
     pub fn write_config(&self, extra_server: &str, routes: &str) {
         let text = format!(
-            "[server]\nhttp_port = {}\nhttps_port = {}\nbind = \"127.0.0.1\"\nstate_dir = \"{}\"\nhealth_interval_secs = 1\n{extra_server}\n\n{routes}\n",
+            "[server]\nhttp_port = {}\nhttps_port = {}\nui_listen = \"127.0.0.1:{}\"\nbind = \"127.0.0.1\"\nstate_dir = \"{}\"\nhealth_interval_secs = 1\n{extra_server}\n\n{routes}\n",
             self.http_port,
             self.https_port,
+            self.ui_port,
             self.dir.join("state").display()
         );
         std::fs::write(&self.config, text).unwrap();

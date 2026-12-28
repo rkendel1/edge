@@ -28,7 +28,6 @@ use crate::certs::{self, CertSource};
 use crate::config::Config;
 use crate::server::App;
 use crate::util;
-use crate::{error, info, warn};
 
 const BACKOFF_SECS: [u64; 7] = [60, 300, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600];
 const RATE_LIMIT_MIN_BACKOFF: u64 = 3600;
@@ -62,6 +61,10 @@ pub fn load_status(state_dir: &Path, domain: &str) -> DomainStatus {
         .unwrap_or_default()
 }
 
+pub fn save_status_pub(state_dir: &Path, domain: &str, st: &DomainStatus) {
+    save_status(state_dir, domain, st)
+}
+
 fn save_status(state_dir: &Path, domain: &str, st: &DomainStatus) {
     let dir = certs::certs_dir(state_dir);
     let _ = util::ensure_dir(&dir, 0o700);
@@ -70,7 +73,12 @@ fn save_status(state_dir: &Path, domain: &str, st: &DomainStatus) {
         &serde_json::to_vec_pretty(st).unwrap_or_default(),
         0o600,
     ) {
-        error!("cannot persist certificate status for {domain}: {e}");
+        crate::ev!(
+            Error,
+            "cert",
+            None,
+            "cannot persist certificate status for {domain}: {e}"
+        );
     }
 }
 
@@ -161,8 +169,16 @@ async fn account(cfg: &Config) -> Result<Account, String> {
                     .await
                     .map_err(|e| format!("cannot load ACME account: {e}"));
             }
-            Ok(_) => info!("ACME directory changed; creating a new account"),
-            Err(e) => warn!(
+            Ok(_) => crate::ev!(
+                Info,
+                "cert",
+                None,
+                "ACME directory changed; creating a new account"
+            ),
+            Err(e) => crate::ev!(
+                Warn,
+                "cert",
+                None,
                 "ACME account file {} unreadable ({e}); creating a new account",
                 path.display()
             ),
@@ -197,7 +213,13 @@ async fn account(cfg: &Config) -> Result<Account, String> {
         0o600,
     )
     .map_err(|e| format!("cannot save ACME account: {e}"))?;
-    info!("created ACME account at {}", s.acme_directory);
+    crate::ev!(
+        Info,
+        "cert",
+        None,
+        "created ACME account at {}",
+        s.acme_directory
+    );
     Ok(acct)
 }
 
@@ -379,7 +401,7 @@ async fn run_once(app: &App) -> u64 {
             match account(cfg).await {
                 Ok(a) => acct = Some(a),
                 Err(e) => {
-                    error!("{e}");
+                    crate::ev!(Error, "cert", None, "{e}");
                     st.failures += 1;
                     st.state = if current.is_some() {
                         "valid".into()
@@ -406,7 +428,10 @@ async fn run_once(app: &App) -> u64 {
             ChallengeType::TlsAlpn01 => "tls-alpn-01",
             _ => "http-01",
         };
-        info!(
+        crate::ev!(
+            Info,
+            "cert",
+            None,
             "{} certificate for {domain} via {ch_name}",
             if current.is_some() {
                 "renewing"
@@ -423,7 +448,10 @@ async fn run_once(app: &App) -> u64 {
                 certs::store_bundle(&state_dir, &domain, &key, &chain).map_err(|e| (false, e))
             }) {
             Ok(cert) => {
-                info!(
+                crate::ev!(
+                    Info,
+                    "cert",
+                    None,
                     "certificate for {domain} stored; valid until {}",
                     util::fmt_rfc3339(cert.not_after)
                 );
@@ -446,7 +474,10 @@ async fn run_once(app: &App) -> u64 {
                 };
                 st.last_error = e.clone();
                 next_wake = next_wake.min(st.next_attempt);
-                error!(
+                crate::ev!(
+                    Error,
+                    "cert",
+                    None,
                     "certificate for {domain} failed (attempt {}{}): {e}; next attempt in {wait}s{}",
                     st.failures,
                     if rate_limited { ", rate limited" } else { "" },

@@ -1,11 +1,16 @@
 //! Command-line interface. One way to do each thing; see docs/cli.md.
+//!
+//! When the server is running, every command goes through the management API on the
+//! local Unix socket (the same API the web UI uses). When it is not running,
+//! configuration commands call the same `manage` operations on the config file directly.
 
 use http::Method;
-use serde_json::Value;
-use std::path::{Path, PathBuf};
+use serde_json::{Value, json};
+use std::path::PathBuf;
 
 use crate::admin::{self, AdminError};
-use crate::config::{self, Config, ConfigStore, Route, TlsMode, Upstream};
+use crate::config::{self, ConfigStore};
+use crate::manage::{self, RouteSpec};
 use crate::util;
 
 pub const USAGE: &str = "\
@@ -24,23 +29,30 @@ Getting started:
       --spa            Static sites: serve index.html for unknown paths
       --browse         Static sites: list directories without index.html
       --no-tls         Serve over plain HTTP only
+  ui                                     Print a one-time login link for the web UI
+  ui password [--remove]                 Set (or remove) the web UI password
 
 Routes and certificates:
-  route list                             Show routes
+  route list                             Show routes with health and HTTPS state
   route update <name> [options]          Change a route: --port P | --upstream U (repeatable),
                                          --domain D (repeatable), --path P, --health-path P,
-                                         --tls auto|off
+                                         --strip-path, --tls auto|off
+  route enable <name> | disable <name>   Serve or stop serving a route (kept in config)
+  route test <name>                      Check connectivity to the route's upstreams
   route remove <name>                    Remove a route
-  cert list                              Certificates, expiry and renewal state
+  cert list                              Certificates, expiry, renewal state, diagnostics
+  cert retry <domain>                    Retry a failed certificate now (skips backoff)
 
 Operations:
-  status                                 Is the server running? Version, uptime, listeners
+  status                                 Is the server running? Version, uptime, resources
   health                                 Upstream health per route
-  logs [-f] [-n N]                       Recent server log lines (-f: follow)
+  logs [-f] [-n N] [--level L] [--category C] [--route R] [--grep TEXT]
+                                         Server events (-f: follow)
   reload                                 Re-read the config file without dropping connections
   validate                               Check the config file (including cert/key files)
   config history                         List saved previous configurations
   config rollback [ID]                   Restore a previous configuration (default: latest)
+  config audit [-n N]                    Who changed what, and when
   upgrade [--file PATH] [--version V]    Upgrade the binary (verified, with automatic rollback)
   rollback                               Return to the previous binary
   version                                Print version
@@ -60,6 +72,7 @@ const BOOL_FLAGS: &[&str] = &[
     "no-restart",
     "json",
     "help",
+    "remove",
 ];
 
 pub struct Args {
@@ -138,61 +151,78 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-/// Ask the running daemon to reload; explain the outcome in plain words.
-fn apply(store: &ConfigStore) -> Result<(), String> {
+/// Call the management API. Ok(None) = the server is not running.
+fn api(
+    store: &ConfigStore,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Option<Value>, String> {
     let cfg = store.load()?;
-    match block_on(admin::call(&cfg.admin_socket(), Method::POST, "/reload")) {
-        Ok((_, v)) if v["ok"] == true => {
-            println!("Applied: {}", v["message"].as_str().unwrap_or("reloaded"));
-            Ok(())
+    match block_on(admin::call(
+        &cfg.admin_socket(),
+        method,
+        path,
+        body.as_ref(),
+    )) {
+        Ok((status, v)) if status.is_success() => Ok(Some(v)),
+        Ok((_, v)) => {
+            let mut msg = v["error"].as_str().unwrap_or("request failed").to_string();
+            if let Some(h) = v["hint"].as_str() {
+                msg.push_str("\nhint: ");
+                msg.push_str(h);
+            }
+            Err(msg)
         }
-        Ok((_, v)) => Err(format!(
-            "saved to {}, but the running server rejected it and kept its previous configuration:\n{}",
-            store.path.display(),
-            v["message"].as_str().unwrap_or("unknown error")
-        )),
-        Err(AdminError::NotRunning(_)) => {
-            println!(
-                "Saved to {}. The server is not running; it will use this when it starts.",
-                store.path.display()
-            );
-            Ok(())
-        }
-        Err(AdminError::Other(e)) => Err(format!(
-            "saved to {}, but could not reach the server to reload: {e}",
+        Err(AdminError::NotRunning) => Ok(None),
+        Err(AdminError::Other(e)) => Err(e),
+    }
+}
+
+/// Like `api`, but the server must be running.
+fn api_up(
+    store: &ConfigStore,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    api(store, method, path, body)?.ok_or_else(|| {
+        format!(
+            "edge is not running (config {}). Start it with `systemctl start edge` or `edge run`.",
             store.path.display()
-        )),
+        )
+    })
+}
+
+fn report_applied(v: &Value, store: &ConfigStore) {
+    match v["applied"].as_str() {
+        Some(a) => println!("Applied: {a}"),
+        None => println!(
+            "Saved to {}. The server is not running; it will use this when it starts.",
+            store.path.display()
+        ),
     }
 }
 
-fn is_dir_target(t: &str) -> bool {
-    t.starts_with('/')
-        || t.starts_with("./")
-        || t.starts_with("../")
-        || t == "."
-        || Path::new(t).is_dir()
+/// Run a mutation through the API, or offline through the same manage operation.
+fn mutation(
+    store: &ConfigStore,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    offline: impl FnOnce(&ConfigStore) -> Result<Value, manage::ApiError>,
+) -> Result<Value, String> {
+    match api(store, method, path, body)? {
+        Some(v) => Ok(v),
+        None => offline(store).map_err(|e| e.to_string()),
+    }
 }
 
-fn route_urls(r: &Route, cfg: &Config) -> Vec<String> {
-    let s = &cfg.server;
-    let (scheme, port, default) = if r.tls == TlsMode::Off {
-        ("http", s.http_port, 80)
-    } else {
-        ("https", s.https_port, 443)
-    };
-    let port = if port == default {
-        String::new()
-    } else {
-        format!(":{port}")
-    };
-    if r.domains.is_empty() {
-        vec![format!("{scheme}://<any host>{port}{}", r.path)]
-    } else {
-        r.domains
-            .iter()
-            .map(|d| format!("{scheme}://{d}{port}{}", r.path))
-            .collect()
-    }
+fn domains_of(args: &Args) -> Vec<String> {
+    args.all("domain")
+        .iter()
+        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect()
 }
 
 fn cmd_expose(args: &Args, store: &ConfigStore) -> Result<(), String> {
@@ -208,77 +238,81 @@ fn cmd_expose(args: &Args, store: &ConfigStore) -> Result<(), String> {
     let [_, name, target] = args.pos.as_slice() else {
         return Err("usage: edge expose <name> <port|host:port|url|directory> [--domain D]".into());
     };
-    if !config::valid_name(name) {
-        return Err(format!(
-            "invalid name {name:?}: use 1-63 lowercase letters, digits, '-' or '_'"
-        ));
+    let is_dir = manage::is_dir_target(target);
+    if !is_dir && (args.has("spa") || args.has("browse")) {
+        return Err("--spa and --browse apply to directories, not upstreams".into());
     }
-    let domains: Vec<String> = args
-        .all("domain")
-        .iter()
-        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-        .collect();
-    let mut route = Route {
-        name: name.clone(),
-        domains: domains.clone(),
-        path: args.get("path").unwrap_or("/").to_string(),
-        strip_path: args.has("strip-path"),
-        tls: if args.has("no-tls") || domains.is_empty() {
-            TlsMode::Off
-        } else {
-            TlsMode::Auto
-        },
-        health_path: args.get("health-path").unwrap_or("").to_string(),
-        ..Default::default()
-    };
-    if is_dir_target(target) {
-        let abs = std::fs::canonicalize(target).map_err(|e| format!("{target}: {e}"))?;
-        if !abs.is_dir() {
-            return Err(format!("{target} is not a directory"));
-        }
-        route.root = abs.display().to_string();
-        route.spa = args.has("spa");
-        route.browse = args.has("browse");
+    let domains = domains_of(args);
+    // Directories are resolved here so a relative path means the caller's directory.
+    let target = if is_dir {
+        std::fs::canonicalize(target)
+            .map_err(|e| format!("{target}: {e}"))?
+            .display()
+            .to_string()
     } else {
-        if args.has("spa") || args.has("browse") {
-            return Err("--spa and --browse apply to directories, not upstreams".into());
-        }
-        let up = Upstream::parse(target).map_err(|e| format!("target {target:?}: {e}"))?;
-        route.upstreams = vec![up.url()];
-    }
-    let saved = route.clone();
-    store.update(move |cfg| {
-        if cfg.route(&route.name).is_some() {
-            return Err(format!(
-                "route {:?} already exists; use `edge route update {}` or remove it first",
-                route.name, route.name
-            ));
-        }
-        cfg.routes.push(route);
-        Ok(())
+        target.clone()
+    };
+    let spec = RouteSpec {
+        name: Some(name.clone()),
+        targets: Some(vec![target]),
+        domains: Some(domains.clone()),
+        path: args.get("path").map(str::to_string),
+        strip_path: Some(args.has("strip-path")),
+        health_path: args.get("health-path").map(str::to_string),
+        spa: Some(args.has("spa")),
+        browse: Some(args.has("browse")),
+        tls: Some(if args.has("no-tls") || domains.is_empty() {
+            "off".into()
+        } else {
+            "auto".into()
+        }),
+        enabled: None,
+    };
+    let body = serde_json::to_value(&spec).unwrap();
+    let v = mutation(store, Method::POST, "/api/routes", Some(body), |s| {
+        manage::create_route(s, &spec, "cli-offline").map(|_| json!({}))
     })?;
     let cfg = store.load()?;
+    let r = cfg.route(name).ok_or("route not found after saving")?;
     println!(
         "Route {:?}: {} -> {}",
-        saved.name,
-        route_urls(&saved, &cfg).join(", "),
-        saved.target_display()
+        r.name,
+        crate::api::route_urls(r, &cfg).join(", "),
+        r.target_display()
     );
-    if saved.tls == TlsMode::Auto {
+    if r.tls == config::TlsMode::Auto {
         println!(
             "HTTPS certificates are obtained automatically. Point DNS for {} at this server; ports 80 and 443 must be reachable.",
-            saved.domains.join(", ")
+            r.domains.join(", ")
         );
-    } else if saved.domains.is_empty() {
+    } else if r.domains.is_empty() {
         println!(
             "No domain given, so this is served over plain HTTP. Add --domain for automatic HTTPS."
         );
     }
-    apply(store)
+    report_applied(&v, store);
+    Ok(())
+}
+
+fn health_word(r: &Value) -> String {
+    let ups = r["upstreams"].as_array().cloned().unwrap_or_default();
+    match r["health"].as_str().unwrap_or("-") {
+        "disabled" => "disabled".into(),
+        h if r["kind"] == "proxy" && !ups.is_empty() && ups[0]["healthy"] != Value::Null => {
+            format!(
+                "{h} ({}/{} up)",
+                ups.iter().filter(|u| u["healthy"] == true).count(),
+                ups.len()
+            )
+        }
+        h => h.into(),
+    }
 }
 
 fn cmd_route(args: &Args, store: &ConfigStore) -> Result<(), String> {
-    match args.pos.get(1).map(|s| s.as_str()) {
+    let sub = args.pos.get(1).map(|s| s.as_str());
+    let name = args.pos.get(2).cloned();
+    match sub {
         Some("list") => {
             args.only(&["json"])?;
             let cfg = store.load()?;
@@ -290,163 +324,81 @@ fn cmd_route(args: &Args, store: &ConfigStore) -> Result<(), String> {
                 println!("No routes. Add one with: edge expose <name> <port> --domain <domain>");
                 return Ok(());
             }
-            let health = block_on(admin::call(&cfg.admin_socket(), Method::GET, "/health"))
-                .ok()
-                .map(|(_, v)| v);
-            println!("{:<16} {:<44} {:<32} HEALTH", "NAME", "URL", "TARGET");
+            let live = api(store, Method::GET, "/api/routes", None).ok().flatten();
+            println!("{:<16} {:<42} {:<30} {:<10} HEALTH", "NAME", "URL", "TARGET", "HTTPS");
             for r in &cfg.routes {
-                let h = health
-                    .as_ref()
-                    .and_then(|h| {
-                        h["routes"]
-                            .as_array()?
-                            .iter()
-                            .find(|x| x["route"] == r.name.as_str())
-                            .cloned()
-                    })
-                    .map(|x| {
-                        let ups = x["upstreams"].as_array().cloned().unwrap_or_default();
-                        let up = ups.iter().filter(|u| u["healthy"] == true).count();
-                        format!("{up}/{} up", ups.len())
-                    })
-                    .unwrap_or_else(|| "-".into());
-                println!(
-                    "{:<16} {:<44} {:<32} {}",
-                    r.name,
-                    route_urls(r, &cfg).join(" "),
-                    r.target_display(),
-                    h
-                );
+                let lv = live.as_ref().and_then(|l| l.as_array()?.iter().find(|x| x["name"] == r.name.as_str()).cloned());
+                let https = match (&lv, r.tls) {
+                    (_, config::TlsMode::Off) => "off".to_string(),
+                    (Some(l), _) => l["https"].as_str().unwrap_or("-").to_string(),
+                    (None, _) => "-".into(),
+                };
+                let health = if r.disabled { "disabled".into() } else { lv.as_ref().map(health_word).unwrap_or_else(|| "-".into()) };
+                println!("{:<16} {:<42} {:<30} {:<10} {}", r.name, crate::api::route_urls(r, &cfg).join(" "), r.target_display(), https, health);
             }
             Ok(())
         }
         Some("remove") => {
             args.only(&[])?;
-            let name = args
-                .pos
-                .get(2)
-                .ok_or("usage: edge route remove <name>")?
-                .clone();
-            store.update(|cfg| {
-                let before = cfg.routes.len();
-                cfg.routes.retain(|r| r.name != name);
-                if cfg.routes.len() == before {
-                    Err(format!("no route named {name:?}"))
-                } else {
-                    Ok(())
-                }
-            })?;
+            let name = name.ok_or("usage: edge route remove <name>")?;
+            let v = mutation(store, Method::DELETE, &format!("/api/routes/{name}"), None, |s| manage::remove_route(s, &name, "cli-offline").map(|_| json!({})))?;
             println!("Removed route {name:?}.");
-            apply(store)
+            report_applied(&v, store);
+            Ok(())
+        }
+        Some(action @ ("enable" | "disable")) => {
+            args.only(&[])?;
+            let name = name.ok_or(format!("usage: edge route {action} <name>"))?;
+            let on = action == "enable";
+            let v = mutation(store, Method::POST, &format!("/api/routes/{name}/{action}"), None, |s| manage::set_enabled(s, &name, on, "cli-offline").map(|_| json!({})))?;
+            println!("Route {name:?} {}.", if on { "enabled" } else { "disabled" });
+            report_applied(&v, store);
+            Ok(())
+        }
+        Some("test") => {
+            args.only(&[])?;
+            let name = name.ok_or("usage: edge route test <name>")?;
+            let v = api_up(store, Method::POST, &format!("/api/routes/{name}/test"), None)?;
+            let mut all_ok = true;
+            for r in v["results"].as_array().cloned().unwrap_or_default() {
+                let ok = r["ok"] == true;
+                all_ok &= ok;
+                println!("{} {}  {}", if ok { "OK  " } else { "FAIL" }, r["target"].as_str().unwrap_or(""), r["detail"].as_str().unwrap_or(""));
+            }
+            if all_ok { Ok(()) } else { Err("one or more upstreams failed the connectivity test".into()) }
         }
         Some("update") => {
-            args.only(&[
-                "port",
-                "upstream",
-                "domain",
-                "path",
-                "health-path",
-                "tls",
-                "strip-path",
-            ])?;
-            let name = args
-                .pos
-                .get(2)
-                .ok_or(
-                    "usage: edge route update <name> [--port P] [--upstream U] [--domain D] ...",
-                )?
-                .clone();
+            args.only(&["port", "upstream", "domain", "path", "health-path", "tls", "strip-path"])?;
+            let name = name.ok_or("usage: edge route update <name> [--port P] [--upstream U] [--domain D] ...")?;
             if args.has("port") && args.has("upstream") {
                 return Err("use either --port or --upstream".into());
             }
-            let mut upstreams = Vec::new();
-            if let Some(p) = args.get("port") {
-                upstreams.push(
-                    Upstream::parse(p)
-                        .map_err(|e| format!("--port: {e}"))?
-                        .url(),
-                );
-            }
-            for u in args.all("upstream") {
-                upstreams.push(
-                    Upstream::parse(&u)
-                        .map_err(|e| format!("--upstream {u}: {e}"))?
-                        .url(),
-                );
-            }
-            let tls = match args.get("tls") {
-                None => None,
-                Some("auto") => Some(TlsMode::Auto),
-                Some("off") => Some(TlsMode::Off),
-                Some(o) => {
-                    return Err(format!(
-                        "--tls must be auto or off (got {o:?}); manual certificates are set in the config file"
-                    ));
-                }
+            let targets: Vec<String> = args.get("port").map(|p| vec![p.to_string()]).unwrap_or_else(|| args.all("upstream"));
+            let domains = domains_of(args);
+            let spec = RouteSpec {
+                targets: (!targets.is_empty()).then_some(targets),
+                domains: (!domains.is_empty()).then_some(domains),
+                path: args.get("path").map(str::to_string),
+                health_path: args.get("health-path").map(str::to_string),
+                strip_path: args.has("strip-path").then_some(true),
+                tls: args.get("tls").map(str::to_string),
+                ..Default::default()
             };
-            let domains: Vec<String> = args
-                .all("domain")
-                .iter()
-                .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-                .collect();
-            let updated = store.update(|cfg| {
-                let r = cfg
-                    .routes
-                    .iter_mut()
-                    .find(|r| r.name == name)
-                    .ok_or_else(|| format!("no route named {name:?}"))?;
-                if !upstreams.is_empty() {
-                    if r.is_static() {
-                        return Err(format!(
-                            "route {name:?} serves files; remove it and expose the upstream instead"
-                        ));
-                    }
-                    r.upstreams = upstreams;
-                }
-                if !domains.is_empty() {
-                    r.domains = domains;
-                }
-                if let Some(p) = args.get("path") {
-                    r.path = p.to_string();
-                }
-                if let Some(h) = args.get("health-path") {
-                    r.health_path = h.to_string();
-                }
-                if args.has("strip-path") {
-                    r.strip_path = true;
-                }
-                if let Some(t) = tls {
-                    r.tls = t;
-                }
-                Ok(r.clone())
-            })?;
+            let body = serde_json::to_value(&spec).unwrap();
+            let v = mutation(store, Method::PUT, &format!("/api/routes/{name}"), Some(body), |s| manage::update_route(s, &name, &spec, "cli-offline").map(|_| json!({})))?;
             let cfg = store.load()?;
-            println!(
-                "Route {:?}: {} -> {}",
-                updated.name,
-                route_urls(&updated, &cfg).join(", "),
-                updated.target_display()
-            );
-            apply(store)
+            if let Some(r) = cfg.route(&name) {
+                println!("Route {:?}: {} -> {}", r.name, crate::api::route_urls(r, &cfg).join(", "), r.target_display());
+            }
+            report_applied(&v, store);
+            Ok(())
         }
-        _ => Err("usage: edge route list | update <name> ... | remove <name>".into()),
-    }
-}
-
-fn daemon(store: &ConfigStore, path: &str) -> Result<Value, String> {
-    let cfg = store.load()?;
-    match block_on(admin::call(&cfg.admin_socket(), Method::GET, path)) {
-        Ok((_, v)) => Ok(v),
-        Err(AdminError::NotRunning(s)) => Err(format!(
-            "edge is not running (no server at {s}). Start it with `systemctl start edge` or `edge run`."
-        )),
-        Err(AdminError::Other(e)) => Err(e),
+        _ => Err("usage: edge route list | update <name> ... | enable <name> | disable <name> | test <name> | remove <name>".into()),
     }
 }
 
 fn ago(ts: u64) -> String {
-    let now = util::unix_now();
-    let d = now.saturating_sub(ts);
+    let d = util::unix_now().saturating_sub(ts);
     match d {
         0..=119 => format!("{d}s"),
         120..=7199 => format!("{}m", d / 60),
@@ -456,11 +408,18 @@ fn ago(ts: u64) -> String {
 }
 
 fn cmd_cert(args: &Args, store: &ConfigStore) -> Result<(), String> {
-    if args.pos.get(1).map(|s| s.as_str()) != Some("list") {
-        return Err("usage: edge cert list".into());
+    match args.pos.get(1).map(|s| s.as_str()) {
+        Some("list") => {}
+        Some("retry") => {
+            let d = args.pos.get(2).ok_or("usage: edge cert retry <domain>")?;
+            let v = api_up(store, Method::POST, &format!("/api/certs/{d}/retry"), None)?;
+            println!("{d}: {}", v["message"].as_str().unwrap_or("scheduled"));
+            return Ok(());
+        }
+        _ => return Err("usage: edge cert list | edge cert retry <domain>".into()),
     }
     args.only(&["json"])?;
-    let v = daemon(store, "/certs")?;
+    let v = api_up(store, Method::GET, "/api/certs", None)?;
     if args.has("json") {
         println!("{}", serde_json::to_string_pretty(&v).unwrap());
         return Ok(());
@@ -471,11 +430,11 @@ fn cmd_cert(args: &Args, store: &ConfigStore) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "{:<36} {:<8} {:<9} {:<22} NOTE",
-        "DOMAIN", "SOURCE", "STATE", "EXPIRES"
+        "{:<34} {:<7} {:<15} {:<24} {:<22} LAST ATTEMPT",
+        "DOMAIN", "SOURCE", "STATE", "ISSUER", "EXPIRES"
     );
     let now = util::unix_now();
-    for c in list {
+    for c in &list {
         let na = c["not_after"].as_u64().unwrap_or(0);
         let expires = if na == 0 {
             "-".into()
@@ -483,47 +442,98 @@ fn cmd_cert(args: &Args, store: &ConfigStore) -> Result<(), String> {
             format!(
                 "{} ({}d)",
                 &util::fmt_rfc3339(na)[..10],
-                (na.saturating_sub(now)) / 86_400
+                na.saturating_sub(now) / 86_400
             )
         };
-        let mut note = c["last_error"].as_str().unwrap_or("").to_string();
-        let next = c["next_attempt"].as_u64().unwrap_or(0);
-        if next > now {
-            note = format!("retry in {}s: {note}", next - now);
-        }
+        let la = c["last_attempt"].as_u64().unwrap_or(0);
         println!(
-            "{:<36} {:<8} {:<9} {:<22} {}",
+            "{:<34} {:<7} {:<15} {:<24} {:<22} {}",
             c["domain"].as_str().unwrap_or(""),
             c["source"].as_str().unwrap_or(""),
             c["state"].as_str().unwrap_or(""),
+            c["issuer"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-"),
             expires,
-            note
+            if la == 0 {
+                "-".to_string()
+            } else {
+                format!(
+                    "{} ago via {}",
+                    ago(la),
+                    c["last_challenge"].as_str().unwrap_or("?")
+                )
+            }
         );
+        let err = c["last_error"].as_str().unwrap_or("");
+        let next = c["next_attempt"].as_u64().unwrap_or(0);
+        if !err.is_empty() {
+            println!("    error: {err}");
+        }
+        if next > now {
+            println!(
+                "    retry in {}s (attempt {}); `edge cert retry {}` to retry now",
+                next - now,
+                c["failures"],
+                c["domain"].as_str().unwrap_or("")
+            );
+        }
+        if let Some(h) = c["hint"].as_str().filter(|h| !h.is_empty()) {
+            println!("    hint: {h}");
+        }
     }
     Ok(())
 }
 
 fn cmd_logs(args: &Args, store: &ConfigStore) -> Result<(), String> {
-    args.only(&["follow", "lines"])?;
+    args.only(&["follow", "lines", "level", "category", "route", "grep"])?;
     let n: u64 = args
         .get("lines")
         .map(|n| n.parse().map_err(|_| "-n needs a number"))
         .transpose()?
         .unwrap_or(50);
+    let mut filter = String::new();
+    for (flag, key) in [
+        ("level", "level"),
+        ("category", "category"),
+        ("route", "route"),
+        ("grep", "q"),
+    ] {
+        if let Some(v) = args.get(flag) {
+            let enc: String = v
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            filter.push_str(&format!("&{key}={enc}"));
+        }
+    }
     let mut after = 0u64;
     let mut first = true;
     loop {
-        let limit = if first { n } else { 1000 };
-        let v = daemon(store, &format!("/logs?after={after}&limit={limit}"))?;
+        let path = if first {
+            format!("/api/logs?limit={n}{filter}")
+        } else {
+            format!("/api/logs?after={after}&limit=1000&wait=25{filter}")
+        };
+        let v = api_up(store, Method::GET, &path, None)?;
         for l in v["lines"].as_array().cloned().unwrap_or_default() {
-            after = l[0].as_u64().unwrap_or(after);
-            println!("{}", l[1].as_str().unwrap_or(""));
+            println!("{}", l.as_str().unwrap_or(""));
+        }
+        after = after.max(v["last_seq"].as_u64().unwrap_or(after));
+        if first && v["access_log"] == false && args.get("category") == Some("access") {
+            eprintln!("note: access logging is off (set access_log = true, or Settings in the UI)");
         }
         first = false;
         if !args.has("follow") {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 }
 
@@ -540,15 +550,145 @@ fn cmd_config(args: &Args, store: &ConfigStore) -> Result<(), String> {
             Ok(())
         }
         Some("rollback") => {
-            let e = store.rollback(args.pos.get(2).map(|s| s.as_str()))?;
+            let id = args.pos.get(2).cloned();
+            let body = json!({"id": id});
+            let v = mutation(
+                store,
+                Method::POST,
+                "/api/config/rollback",
+                Some(body),
+                |s| {
+                    manage::rollback(s, id.as_deref(), "cli-offline")
+                        .map(|id| json!({"restored": id}))
+                },
+            )?;
             println!(
-                "Restored configuration {} (from {}). The replaced version was saved to history.",
-                e.id,
-                util::fmt_rfc3339(e.saved_at)
+                "Restored configuration {}. The replaced version was saved to history.",
+                v["restored"].as_str().unwrap_or("?")
             );
-            apply(store)
+            report_applied(&v, store);
+            Ok(())
         }
-        _ => Err("usage: edge config history | edge config rollback [ID]".into()),
+        Some("audit") => {
+            args.only(&["lines"])?;
+            let n: usize = args.get("lines").and_then(|n| n.parse().ok()).unwrap_or(30);
+            let list = match api(store, Method::GET, &format!("/api/audit?limit={n}"), None)? {
+                Some(v) => v.as_array().cloned().unwrap_or_default(),
+                None => manage::read_audit(&store.load()?.state_dir(), n),
+            };
+            if list.is_empty() {
+                println!("No configuration changes recorded yet.");
+            }
+            for a in list {
+                println!(
+                    "{}  {:<14} {} {} {}{}",
+                    util::fmt_rfc3339(a["ts"].as_u64().unwrap_or(0)),
+                    a["actor"].as_str().unwrap_or(""),
+                    a["action"].as_str().unwrap_or(""),
+                    a["target"].as_str().unwrap_or(""),
+                    if a["ok"] == true { "ok" } else { "REJECTED" },
+                    a["detail"]
+                        .as_str()
+                        .filter(|d| !d.is_empty())
+                        .map(|d| format!(": {d}"))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        _ => Err(
+            "usage: edge config history | edge config rollback [ID] | edge config audit [-n N]"
+                .into(),
+        ),
+    }
+}
+
+fn read_secret(prompt: &str) -> Result<String, String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    let mut saved = None;
+    if tty {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        // SAFETY: termios calls on stdin's fd with a properly initialized struct.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) == 0 {
+                saved = Some(t);
+                t.c_lflag &= !libc::ECHO;
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
+    }
+    let mut line = String::new();
+    let r = stdin.lock().read_line(&mut line);
+    if let Some(t) = saved {
+        // SAFETY: restoring the attributes read above.
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+        eprintln!();
+    }
+    r.map_err(|e| e.to_string())?;
+    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+}
+
+fn cmd_ui(args: &Args, store: &ConfigStore) -> Result<(), String> {
+    match args.pos.get(1).map(|s| s.as_str()) {
+        None => {
+            let v = api_up(store, Method::POST, "/api/ui/login-link", None)?;
+            println!(
+                "Open this link within {} minutes (single use):\n\n  {}\n",
+                v["expires_in"].as_u64().unwrap_or(600) / 60,
+                v["url"].as_str().unwrap_or("")
+            );
+            println!(
+                "From another machine, tunnel first:  ssh -L {0}:127.0.0.1:{0} <user>@<this-server>",
+                v["port"]
+            );
+            if let Some(r) = v["remote_url"].as_str() {
+                println!("Remote UI (password login): {r}");
+            }
+            Ok(())
+        }
+        Some("password") => {
+            args.only(&["remove"])?;
+            let cfg = store.load()?;
+            let path = crate::ui::password_path(&cfg.state_dir());
+            if args.has("remove") {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => println!(
+                        "UI password removed. Remote UI access is now disabled; use `edge ui` for local login links."
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        println!("No UI password was set.")
+                    }
+                    Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+                }
+                manage::audit(store, "cli", "remove ui password", "ui", &Ok(()));
+                return Ok(());
+            }
+            let pw = read_secret("New UI password (min 12 characters): ")?;
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) && read_secret("Repeat: ")? != pw
+            {
+                return Err("passwords do not match; nothing changed".into());
+            }
+            crate::ui::set_password(&cfg.state_dir(), &pw)?;
+            manage::audit(store, "cli", "set ui password", "ui", &Ok(()));
+            println!(
+                "UI password set (stored as a PBKDF2 hash in {}).",
+                path.display()
+            );
+            Ok(())
+        }
+        _ => Err("usage: edge ui | edge ui password [--remove]".into()),
+    }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n > 1 << 20 {
+        format!("{:.1} MB", n as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", n / 1024)
     }
 }
 
@@ -583,6 +723,7 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "cert" => cmd_cert(&args, &store),
         "config" => cmd_config(&args, &store),
         "logs" => cmd_logs(&args, &store),
+        "ui" => cmd_ui(&args, &store),
         "validate" => {
             let cfg = store.load()?;
             cfg.validate_deep().map_err(|errs| {
@@ -596,13 +737,14 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "reload" => {
-            store.load()?;
-            apply(&store)
+            let v = api_up(&store, Method::POST, "/api/reload", None)?;
+            report_applied(&v, &store);
+            Ok(())
         }
         "status" => {
             let cfg = store.load()?;
-            match block_on(admin::call(&cfg.admin_socket(), Method::GET, "/status")) {
-                Ok((_, v)) => {
+            match api(&store, Method::GET, "/api/status", None)? {
+                Some(v) => {
                     println!(
                         "edge {} is running (pid {})",
                         v["version"].as_str().unwrap_or("?"),
@@ -613,9 +755,13 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
                         ago(v["started_at"].as_u64().unwrap_or(0))
                     );
                     println!(
-                        "  listening: http {}, https {}",
+                        "  listening: http {}, https {}, ui {}",
                         v["listen_http"].as_str().unwrap_or(""),
-                        v["listen_https"].as_str().unwrap_or("")
+                        v["listen_https"].as_str().unwrap_or(""),
+                        v["listen_ui"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("off")
                     );
                     println!(
                         "  config:    {} (generation {}, loaded {} ago)",
@@ -624,27 +770,42 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
                         ago(v["loaded_at"].as_u64().unwrap_or(0))
                     );
                     println!("  routes:    {}", v["routes"]);
-                    println!("  requests:  {}", v["requests"]);
+                    println!(
+                        "  traffic:   {} requests, {} open connections",
+                        v["requests"], v["connections"]
+                    );
+                    if let Some(rss) = v["rss_bytes"].as_u64() {
+                        println!(
+                            "  resources: {} memory, {:.1}% CPU",
+                            fmt_bytes(rss),
+                            v["cpu_percent"].as_f64().unwrap_or(0.0)
+                        );
+                    }
                     Ok(())
                 }
-                Err(AdminError::NotRunning(_)) => Err(format!(
+                None => Err(format!(
                     "edge is not running. Config: {} ({} routes). Start it with `systemctl start edge` or `edge run`.",
                     store.path.display(),
                     cfg.routes.len()
                 )),
-                Err(AdminError::Other(e)) => Err(e),
             }
         }
         "health" => {
-            let v = daemon(&store, "/health")?;
-            for r in v["routes"].as_array().cloned().unwrap_or_default() {
-                println!("{}", r["route"].as_str().unwrap_or(""));
+            let v = api_up(&store, Method::GET, "/api/routes", None)?;
+            for r in v.as_array().cloned().unwrap_or_default() {
+                println!("{}  {}", r["name"].as_str().unwrap_or(""), health_word(&r));
                 for u in r["upstreams"].as_array().cloned().unwrap_or_default() {
                     let ok = u["healthy"] == true;
                     let err = u["last_error"].as_str().unwrap_or("");
                     println!(
                         "  {} {}{}",
-                        if ok { "UP  " } else { "DOWN" },
+                        if u["healthy"] == Value::Null {
+                            "-   "
+                        } else if ok {
+                            "UP  "
+                        } else {
+                            "DOWN"
+                        },
                         u["url"].as_str().unwrap_or(""),
                         if !ok && !err.is_empty() {
                             format!("  ({err})")
@@ -657,7 +818,10 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "install" => crate::ops::install(&args, &store),
-        "upgrade" => crate::ops::upgrade(&args, &store),
+        "upgrade" => match args.get("from-request") {
+            Some(p) => crate::ops::run_request(std::path::Path::new(p), &store),
+            None => crate::ops::upgrade(&args, &store),
+        },
         "rollback" => crate::ops::rollback(&args, &store),
         other => Err(format!("unknown command {other:?}. Run `edge help`.")),
     }

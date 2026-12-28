@@ -225,10 +225,22 @@ async fn gzip_on_the_fly_and_precompressed() {
     std::thread::sleep(std::time::Duration::from_millis(1100)); // ensure a new mtime second
     let changed = "let changed = true;\n".repeat(200);
     write_file(&www.join("app.js"), changed.as_bytes());
-    let r = get_with(edge.http_port, "x", "/app.js", &[("accept-encoding", "gzip")]).await;
+    let r = get_with(
+        edge.http_port,
+        "x",
+        "/app.js",
+        &[("accept-encoding", "gzip")],
+    )
+    .await;
     let mut d = Vec::new();
-    flate2::read::GzDecoder::new(&r.body[..]).read_to_end(&mut d).unwrap();
-    assert_eq!(d, changed.as_bytes(), "stale compressed content served after file change");
+    flate2::read::GzDecoder::new(&r.body[..])
+        .read_to_end(&mut d)
+        .unwrap();
+    assert_eq!(
+        d,
+        changed.as_bytes(),
+        "stale compressed content served after file change"
+    );
     // Precompressed sidecar wins and is served as-is.
     write_file(&www.join("app.js.br"), b"pretend-brotli");
     let r = get_with(

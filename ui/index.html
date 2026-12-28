@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>edge</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="app" class="shell">
+  <header class="top">
+    <a class="brand" href="#/overview"><img src="/favicon.svg" alt=""> edge</a>
+    <nav id="nav" aria-label="Main">
+      <a href="#/overview" data-screen="overview">Overview</a>
+      <a href="#/routes" data-screen="routes">Routes</a>
+      <a href="#/certs" data-screen="certs">Certificates</a>
+      <a href="#/logs" data-screen="logs">Logs</a>
+      <a href="#/settings" data-screen="settings">Settings</a>
+      <a href="#/system" data-screen="system">System</a>
+    </nav>
+    <button id="logout" class="link" type="button" hidden>Log out</button>
+  </header>
+  <main id="main" tabindex="-1"><p class="muted">Loading…</p></main>
+  <div id="toast" role="status" aria-live="polite"></div>
+</div>
+</body>
+</html>

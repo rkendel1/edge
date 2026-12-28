@@ -46,6 +46,15 @@ pub struct LoadedCert {
     pub not_before: u64,
     pub not_after: u64,
     pub source: CertSource,
+    /// Issuer common name (display only).
+    pub issuer: String,
+}
+
+fn issuer_of(ck: &CertifiedKey) -> String {
+    ck.cert
+        .first()
+        .and_then(|c| parse_issuer(c))
+        .unwrap_or_default()
 }
 
 /// Parse a PEM private key and certificate chain from text; verify they belong together.
@@ -75,6 +84,7 @@ pub fn load_pem_pair(cert: &Path, key: &Path) -> Result<LoadedCert, String> {
     let k = std::fs::read(key).map_err(|e| format!("cannot read {}: {e}", key.display()))?;
     let (key, not_before, not_after) = parse_pem_bundle(&c, &k)?;
     Ok(LoadedCert {
+        issuer: issuer_of(&key),
         key,
         not_before,
         not_after,
@@ -158,6 +168,41 @@ pub fn parse_validity(der: &[u8]) -> Option<(u64, u64)> {
     Some((parse_time(t1, nb)?, parse_time(t2, na)?))
 }
 
+/// Issuer common name (or organization) of a DER certificate, for display.
+pub fn parse_issuer(der: &[u8]) -> Option<String> {
+    let (_, cert, _) = der_read(der)?;
+    let (_, tbs, _) = der_read(cert)?;
+    let (t, _, mut rest) = der_read(tbs)?;
+    if t == 0xa0 {
+        rest = der_read(rest)?.2; // skip serial after explicit version
+    }
+    let (_, _, r) = der_read(rest)?; // signature algorithm
+    let (t, issuer, _) = der_read(r)?;
+    if t != 0x30 {
+        return None;
+    }
+    let (mut cn, mut org) = (None, None);
+    let mut rdns = issuer;
+    while !rdns.is_empty() {
+        let (_, set, next) = der_read(rdns)?;
+        rdns = next;
+        let mut atvs = set;
+        while !atvs.is_empty() {
+            let (_, atv, n2) = der_read(atvs)?;
+            atvs = n2;
+            let (_, oid, after) = der_read(atv)?;
+            let (_, val, _) = der_read(after)?;
+            let v = String::from_utf8_lossy(val).to_string();
+            match oid {
+                [0x55, 0x04, 0x03] => cn = Some(v),
+                [0x55, 0x04, 0x0a] => org = Some(v),
+                _ => {}
+            }
+        }
+    }
+    cn.or(org)
+}
+
 // ---- Persistence ----
 
 pub fn certs_dir(state_dir: &Path) -> PathBuf {
@@ -179,6 +224,7 @@ pub fn load_stored(state_dir: &Path, domain: &str) -> Result<Option<LoadedCert>,
     let (key, nb, na) =
         parse_pem_bundle(&data, &data).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(Some(LoadedCert {
+        issuer: issuer_of(&key),
         key,
         not_before: nb,
         not_after: na,
@@ -216,6 +262,7 @@ pub fn store_bundle(
     util::atomic_write(&path, bundle.as_bytes(), 0o600)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(LoadedCert {
+        issuer: issuer_of(&key),
         key,
         not_before: nb,
         not_after: na,
@@ -333,6 +380,10 @@ pub mod tests {
         let (nb, na) = parse_validity(cert.der()).unwrap();
         assert_eq!(util::fmt_rfc3339(nb), "2025-01-02T00:00:00Z");
         assert_eq!(util::fmt_rfc3339(na), "2051-03-04T00:00:00Z"); // GeneralizedTime (>= 2050)
+        assert_eq!(
+            parse_issuer(cert.der()).as_deref(),
+            Some("rcgen self signed cert")
+        );
     }
 
     #[test]
@@ -398,6 +449,7 @@ pub mod tests {
         store.insert(
             "*.example.com",
             LoadedCert {
+                issuer: issuer_of(&key),
                 key,
                 not_before: nb,
                 not_after: na,

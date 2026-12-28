@@ -16,6 +16,7 @@ use crate::util;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/edge/edge.toml";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/edge";
+pub const DEFAULT_UI_LISTEN: &str = "127.0.0.1:9180";
 pub const LETS_ENCRYPT_PRODUCTION: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const HISTORY_KEEP: usize = 50;
@@ -69,6 +70,15 @@ pub struct ServerConfig {
     /// Base URL for release downloads used by `edge upgrade`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub release_url: String,
+    /// Minimum log level: debug, info, warn, error.
+    pub log_level: String,
+    /// Maximum simultaneous client connections (0 = unlimited). Restart to change.
+    pub max_connections: u32,
+    /// Management UI listener; must be a loopback address. Empty disables the UI.
+    pub ui_listen: String,
+    /// Optional host name serving the management UI over HTTPS (remote access; needs a UI password).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ui_domain: String,
 }
 
 impl Default for ServerConfig {
@@ -90,6 +100,10 @@ impl Default for ServerConfig {
             shutdown_timeout_secs: 30,
             health_interval_secs: 10,
             release_url: String::new(),
+            log_level: "info".into(),
+            max_connections: 10_000,
+            ui_listen: DEFAULT_UI_LISTEN.into(),
+            ui_domain: String::new(),
         }
     }
 }
@@ -153,6 +167,9 @@ pub struct Route {
     pub cert_file: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key_file: String,
+    /// A disabled route stays in the file but is not served.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub disabled: bool,
     /// Headers set on requests sent upstream.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub request_headers: BTreeMap<String, String>,
@@ -210,8 +227,12 @@ impl Config {
     pub fn acme_domains(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        if !self.server.ui_domain.is_empty() {
+            seen.insert(self.server.ui_domain.clone());
+            out.push(self.server.ui_domain.clone());
+        }
         for r in &self.routes {
-            if r.tls == TlsMode::Auto {
+            if r.tls == TlsMode::Auto && !r.disabled {
                 for d in &r.domains {
                     if seen.insert(d.clone()) {
                         out.push(d.clone());
@@ -264,6 +285,38 @@ impl Config {
             }
         }
 
+        if crate::log::Level::parse(&s.log_level).is_none() {
+            errs.push(format!(
+                "server: log_level must be debug, info, warn or error (got {:?})",
+                s.log_level
+            ));
+        }
+        if !s.ui_listen.is_empty() {
+            match s.ui_listen.parse::<std::net::SocketAddr>() {
+                Ok(a) if a.ip().is_loopback() => {
+                    if a.port() == s.http_port || a.port() == s.https_port {
+                        errs.push("server: ui_listen port must differ from http_port and https_port".into());
+                    }
+                }
+                Ok(_) => errs.push(format!(
+                    "server: ui_listen {:?} is not a loopback address. The management UI only listens locally; \
+                     for remote access set ui_domain (HTTPS + password) or use an SSH tunnel",
+                    s.ui_listen
+                )),
+                Err(_) => errs.push(format!("server: ui_listen must look like 127.0.0.1:9180 (got {:?})", s.ui_listen)),
+            }
+        }
+        if !s.ui_domain.is_empty() {
+            if !is_public_name(&s.ui_domain) || !valid_host_pattern(&s.ui_domain) {
+                errs.push(format!("server: ui_domain {:?} must be a public host name (it gets an automatic certificate)", s.ui_domain));
+            }
+            if self.routes.iter().any(|r| r.domains.contains(&s.ui_domain)) {
+                errs.push(format!(
+                    "server: ui_domain {:?} is also used by a route; use a dedicated name",
+                    s.ui_domain
+                ));
+            }
+        }
         let mut names = HashSet::new();
         let mut host_paths = HashSet::new();
         for r in &self.routes {

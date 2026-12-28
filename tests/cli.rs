@@ -131,9 +131,18 @@ async fn admin_interface_is_local_only() {
         }
     }
     ports.sort();
-    let mut want = vec![edge.http_port, edge.https_port];
+    let mut want = vec![edge.http_port, edge.https_port, edge.ui_port];
     want.sort();
     assert_eq!(ports, want, "unexpected TCP listeners");
+    // The management UI listener is bound to loopback only.
+    let ui_hex = format!("0100007F:{:04X}", edge.ui_port);
+    assert!(
+        std::fs::read_to_string("/proc/net/tcp")
+            .unwrap()
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(ui_hex.as_str())),
+        "UI not on 127.0.0.1"
+    );
     // A second instance refuses to start rather than stealing the socket.
     let o = Command::new(BIN)
         .args(["--config", edge.config.to_str().unwrap(), "run"])
@@ -169,11 +178,16 @@ fn install_into_root_is_idempotent_and_preserves_config() {
     );
     let u = std::fs::read_to_string(&unit).unwrap();
     assert!(
-        u.contains("DynamicUser=yes")
+        u.contains("User=edge")
+            && u.contains("ReadWritePaths=/etc/edge /var/lib/edge")
             && u.contains("CAP_NET_BIND_SERVICE")
             && u.contains("ExecReload"),
         "{u}"
     );
+    let helper =
+        std::fs::read_to_string(root.join("etc/systemd/system/edge-upgrade.service")).unwrap();
+    assert!(helper.contains("upgrade --from-request"), "{helper}");
+    assert!(root.join("etc/systemd/system/edge-upgrade.path").is_file());
     // Re-running install keeps the (possibly edited) config.
     std::fs::write(
         &conf,

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::config::Upstream;
 use crate::http_util::{Body, empty, text_response};
-use crate::{info, warn};
+use crate::warn;
 
 pub type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
 
@@ -58,13 +58,25 @@ impl UpstreamState {
         self.consecutive_failures.fetch_add(1, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = err.to_string();
         if self.healthy.swap(false, Ordering::Relaxed) {
-            warn!("upstream {} marked down: {err}", self.upstream.url());
+            crate::ev!(
+                Warn,
+                "health",
+                None,
+                "upstream {} marked down: {err}",
+                self.upstream.url()
+            );
         }
     }
     fn mark_up(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
         if !self.healthy.swap(true, Ordering::Relaxed) {
-            info!("upstream {} is healthy again", self.upstream.url());
+            crate::ev!(
+                Info,
+                "health",
+                None,
+                "upstream {} is healthy again",
+                self.upstream.url()
+            );
         }
     }
 }
@@ -189,7 +201,8 @@ fn upstream_uri(up: &Upstream, path_and_query: &str) -> Result<Uri, http::Error>
         .scheme(if up.tls { "https" } else { "http" })
         .authority(up.authority())
         .path_and_query(path_and_query)
-        .build()}
+        .build()
+}
 
 pub async fn forward(ctx: ProxyCtx<'_>, mut req: Request<Incoming>) -> Response<Body> {
     let upgrade = upgrade_protocol(req.headers());

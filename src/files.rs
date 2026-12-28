@@ -193,11 +193,18 @@ fn within_root(root: &Path, p: &Path) -> Option<PathBuf> {
 }
 
 fn mtime_secs(m: &std::fs::Metadata) -> u64 {
-    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn gzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut enc = GzEncoder::new(Vec::with_capacity(data.len() / 3 + 64), Compression::new(GZIP_LEVEL));
+    let mut enc = GzEncoder::new(
+        Vec::with_capacity(data.len() / 3 + 64),
+        Compression::new(GZIP_LEVEL),
+    );
     enc.write_all(data)?;
     enc.finish()
 }
@@ -207,7 +214,8 @@ fn gzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
 /// a new key; when the byte budget is exceeded the cache is simply cleared.
 const GZ_CACHE_MAX_BYTES: usize = 16 << 20;
 type GzKey = (PathBuf, u64, u64);
-static GZ_CACHE: std::sync::Mutex<Option<(usize, std::collections::HashMap<GzKey, Bytes>)>> = std::sync::Mutex::new(None);
+static GZ_CACHE: std::sync::Mutex<Option<(usize, std::collections::HashMap<GzKey, Bytes>)>> =
+    std::sync::Mutex::new(None);
 
 fn gz_cache_get(k: &GzKey) -> Option<Bytes> {
     GZ_CACHE.lock().ok()?.as_ref()?.1.get(k).cloned()
@@ -227,9 +235,20 @@ fn gz_cache_put(k: GzKey, v: Bytes) {
 }
 
 /// Synchronous resolution: runs on the blocking pool.
-fn resolve_blocking(root: &Path, spa: bool, browse: bool, rel_path: &str, query: Option<&str>, want: Want) -> Found {
-    let Ok(root) = std::fs::canonicalize(root) else { return Found::Missing };
-    let Some(segs) = safe_segments(rel_path) else { return Found::Missing };
+fn resolve_blocking(
+    root: &Path,
+    spa: bool,
+    browse: bool,
+    rel_path: &str,
+    query: Option<&str>,
+    want: Want,
+) -> Found {
+    let Ok(root) = std::fs::canonicalize(root) else {
+        return Found::Missing;
+    };
+    let Some(segs) = safe_segments(rel_path) else {
+        return Found::Missing;
+    };
     let mut path = root.clone();
     for s in &segs {
         path.push(s);
@@ -247,7 +266,11 @@ fn resolve_blocking(root: &Path, spa: bool, browse: bool, rel_path: &str, query:
             let index = path.join("index.html");
             match std::fs::metadata(&index) {
                 Ok(m) if m.is_file() => Some((index, m)),
-                _ if browse => return within_root(&root, &path).map(Found::Listing).unwrap_or(Found::Missing),
+                _ if browse => {
+                    return within_root(&root, &path)
+                        .map(Found::Listing)
+                        .unwrap_or(Found::Missing);
+                }
                 _ => None,
             }
         }
@@ -256,10 +279,17 @@ fn resolve_blocking(root: &Path, spa: bool, browse: bool, rel_path: &str, query:
     };
     if found.is_none() && spa {
         let index = root.join("index.html");
-        found = std::fs::metadata(&index).ok().filter(|m| m.is_file()).map(|m| (index, m));
+        found = std::fs::metadata(&index)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| (index, m));
     }
-    let Some((path, meta)) = found else { return Found::Missing };
-    let Some(path) = within_root(&root, &path) else { return Found::Missing };
+    let Some((path, meta)) = found else {
+        return Found::Missing;
+    };
+    let Some(path) = within_root(&root, &path) else {
+        return Found::Missing;
+    };
     let mime = mime_for(&path);
     let mut chosen: Option<(&'static str, PathBuf, u64)> = None;
     if compressible(mime) {
@@ -276,24 +306,32 @@ fn resolve_blocking(root: &Path, spa: bool, browse: bool, rel_path: &str, query:
             }
         }
     }
-    let gzip_live = chosen.is_none() && compressible(mime) && meta.len() >= MIN_COMPRESS && want.gzip && !want.range;
+    let gzip_live = chosen.is_none()
+        && compressible(mime)
+        && meta.len() >= MIN_COMPRESS
+        && want.gzip
+        && !want.range;
     let (file_path, len, encoding) = match &chosen {
         Some((c, p, l)) => (p.clone(), *l, Some(*c)),
         None if gzip_live => (path.clone(), meta.len(), Some("gzip")),
         None => (path.clone(), meta.len(), None),
     };
-    let Ok(mut file) = std::fs::File::open(&file_path) else { return Found::Missing };
+    let Ok(mut file) = std::fs::File::open(&file_path) else {
+        return Found::Missing;
+    };
     let mut inline = None;
     if len <= INLINE_MAX && !want.range {
-        let mut buf = Vec::with_capacity(len as usize);
-        if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
-            return Found::Missing;
-        }
+        let key = (file_path.clone(), mtime_secs(&meta), meta.len());
         if gzip_live {
-            let key = (file_path.clone(), mtime_secs(&meta), meta.len());
-            if let Some(z) = gz_cache_get(&key) {
-                inline = Some(z);
-            } else {
+            // Cache hit: no read, no allocation proportional to the file.
+            inline = gz_cache_get(&key);
+        }
+        if inline.is_none() {
+            let mut buf = Vec::with_capacity(len as usize);
+            if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
+                return Found::Missing;
+            }
+            if gzip_live {
                 match gzip_bytes(&buf) {
                     Ok(z) => {
                         let z = Bytes::from(z);
@@ -302,9 +340,9 @@ fn resolve_blocking(root: &Path, spa: bool, browse: bool, rel_path: &str, query:
                     }
                     Err(_) => return Found::Missing,
                 }
+            } else {
+                inline = Some(Bytes::from(buf));
             }
-        } else {
-            inline = Some(Bytes::from(buf));
         }
     }
     Found::File(Picked {
@@ -359,23 +397,43 @@ fn parse_range(v: &str, len: u64) -> Result<Option<(u64, u64)>, ()> {
     Ok(Some((start, end)))
 }
 
-pub async fn serve(site: &StaticSite, method: &Method, headers: &HeaderMap, rel_path: &str, query: Option<&str>) -> Response<Body> {
+pub async fn serve(
+    site: &StaticSite,
+    method: &Method,
+    headers: &HeaderMap,
+    rel_path: &str,
+    query: Option<&str>,
+) -> Response<Body> {
     if method != Method::GET && method != Method::HEAD {
         let mut r = text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        r.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        r.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         return r;
     }
-    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let want = Want { br: accepts(headers, "br"), gzip: accepts(headers, "gzip"), range: range_hdr.is_some() };
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let want = Want {
+        br: accepts(headers, "br"),
+        gzip: accepts(headers, "gzip"),
+        range: range_hdr.is_some(),
+    };
     let (root, spa, browse) = (site.root.clone(), site.spa, site.browse);
     let (rp, q) = (rel_path.to_string(), query.map(str::to_string));
-    let found = tokio::task::spawn_blocking(move || resolve_blocking(&root, spa, browse, &rp, q.as_deref(), want))
-        .await
-        .unwrap_or(Found::Missing);
+    let found = tokio::task::spawn_blocking(move || {
+        resolve_blocking(&root, spa, browse, &rp, q.as_deref(), want)
+    })
+    .await
+    .unwrap_or(Found::Missing);
     let p = match found {
         Found::File(p) => p,
         Found::Redirect(loc) => {
-            return Response::builder().status(StatusCode::PERMANENT_REDIRECT).header(header::LOCATION, loc).body(empty()).expect("valid response");
+            return Response::builder()
+                .status(StatusCode::PERMANENT_REDIRECT)
+                .header(header::LOCATION, loc)
+                .body(empty())
+                .expect("valid response");
         }
         Found::Listing(dir) => return listing(&dir, rel_path, method).await,
         Found::Missing => return text_response(StatusCode::NOT_FOUND, "not found"),
@@ -385,12 +443,20 @@ pub async fn serve(site: &StaticSite, method: &Method, headers: &HeaderMap, rel_
         Some(c) => format!("{}-{c}\"", base_etag.trim_end_matches('"')),
         None => base_etag,
     };
-    let last_modified = httpdate::fmt_http_date(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime));
+    let last_modified =
+        httpdate::fmt_http_date(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime));
     let mut b = Response::builder()
         .header(header::CONTENT_TYPE, p.mime)
         .header(header::ETAG, &etag)
         .header(header::LAST_MODIFIED, &last_modified)
-        .header(header::ACCEPT_RANGES, if p.encoding.is_none() { "bytes" } else { "none" });
+        .header(
+            header::ACCEPT_RANGES,
+            if p.encoding.is_none() {
+                "bytes"
+            } else {
+                "none"
+            },
+        );
     if compressible(p.mime) {
         b = b.header(header::VARY, "Accept-Encoding");
     }
@@ -404,13 +470,24 @@ pub async fn serve(site: &StaticSite, method: &Method, headers: &HeaderMap, rel_
     // Conditional requests (If-None-Match takes precedence over If-Modified-Since).
     let not_modified = if headers.contains_key(header::IF_NONE_MATCH) {
         etag_matches(headers.get(header::IF_NONE_MATCH), &etag)
-    } else if let Some(ims) = headers.get(header::IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()).and_then(|v| httpdate::parse_http_date(v).ok()) {
-        p.mtime <= ims.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    } else if let Some(ims) = headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| httpdate::parse_http_date(v).ok())
+    {
+        p.mtime
+            <= ims
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
     } else {
         false
     };
     if not_modified {
-        return b.status(StatusCode::NOT_MODIFIED).body(empty()).expect("valid response");
+        return b
+            .status(StatusCode::NOT_MODIFIED)
+            .body(empty())
+            .expect("valid response");
     }
 
     let mut start = 0u64;
@@ -421,7 +498,10 @@ pub async fn serve(site: &StaticSite, method: &Method, headers: &HeaderMap, rel_
             let if_range_ok = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
                 None => true,
                 Some(v) if v.starts_with('"') || v.starts_with("W/") => v == etag,
-                Some(v) => httpdate::parse_http_date(v).ok() == Some(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime)),
+                Some(v) => {
+                    httpdate::parse_http_date(v).ok()
+                        == Some(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime))
+                }
             };
             if if_range_ok {
                 match parse_range(rv, p.len) {
@@ -457,8 +537,22 @@ pub async fn serve(site: &StaticSite, method: &Method, headers: &HeaderMap, rel_
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR, "read error");
     }
-    let gzip = p.gzip_stream.then(|| Some(GzEncoder::new(Vec::with_capacity(CHUNK), Compression::new(GZIP_LEVEL))));
-    b.body(FileBody { file, remaining: len, buf: vec![0; CHUNK], gzip }.boxed()).expect("valid response")
+    let gzip = p.gzip_stream.then(|| {
+        Some(GzEncoder::new(
+            Vec::with_capacity(CHUNK),
+            Compression::new(GZIP_LEVEL),
+        ))
+    });
+    b.body(
+        FileBody {
+            file,
+            remaining: len,
+            buf: vec![0; CHUNK],
+            gzip,
+        }
+        .boxed(),
+    )
+    .expect("valid response")
 }
 
 /// Streams a file region in 64 KiB chunks, optionally gzip-compressing on the fly.
@@ -585,7 +679,6 @@ async fn listing(dir: &Path, rel_path: &str, method: &Method) -> Response<Body> 
         .body(body)
         .expect("valid response")
 }
-
 
 #[cfg(test)]
 mod tests {

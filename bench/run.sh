@@ -153,7 +153,10 @@ bench_server() { # $1 = name, $2 = binary
   run "proxy, $HIGH_CONNS conns (h1)" -z "$DURATION" -c "$HIGH_CONNS" "http://127.0.0.1:$HTTP/"
   run "HTTPS proxy (h2)"            -z "$DURATION" -c "$CONNS" --http2 --insecure --connect-to "bench.local:$HTTPS:127.0.0.1:$HTTPS" "https://bench.local:$HTTPS/"
   run "TLS handshake per request"   -z "$DURATION" -c 16 --disable-keepalive --insecure --connect-to "bench.local:$HTTPS:127.0.0.1:$HTTPS" "https://bench.local:$HTTPS/"
-  # Large streaming transfer: time and peak RSS.
+  # Large streaming transfer in a fresh process (RSS never shrinks, so earlier
+  # high-concurrency runs would otherwise dominate the peak): time and peak RSS.
+  stop_server
+  start_server "$name" "$bin"
   local peak=0 t0; t0=$(date +%s%N)
   taskset -c "$LOADGEN_CPUS" curl -s -o /dev/null "http://127.0.0.1:$HTTP/big?mb=$STREAM_MB" &
   local cpid=$!

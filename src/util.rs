@@ -86,6 +86,7 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
+    match_dir_owner(&tmp, dir);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -94,6 +95,36 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// When running as root (CLI under sudo), give files we create the owner of the
+/// directory they live in, so the unprivileged service user can still update them.
+pub fn match_dir_owner(file: &Path, dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    if let Ok(m) = fs::metadata(dir) {
+        let _ = std::os::unix::fs::chown(file, Some(m.uid()), Some(m.gid()));
+    }
+}
+
+/// Append one line (durably) to a file created with `mode` if missing.
+pub fn append_line(path: &Path, line: &str, mode: u32) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let existed = path.exists();
+    let mut f = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(mode)
+        .open(path)?;
+    if !existed {
+        match_dir_owner(path, dir);
+    }
+    f.write_all(format!("{line}\n").as_bytes())?;
+    f.sync_data()
 }
 
 /// An exclusive advisory lock (flock) held until dropped.
@@ -113,6 +144,9 @@ impl FileLock {
             .truncate(false)
             .mode(0o600)
             .open(path)?;
+        if let Some(dir) = path.parent() {
+            match_dir_owner(path, dir);
+        }
         // SAFETY: flock on a valid, owned fd.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if rc != 0 {
