@@ -508,7 +508,8 @@ async fn handle_inner(
         );
         return r;
     }
-    crate::api::handle(&app, req, &format!("ui:{label}"), false).await
+    let origin = if remote { "ui-remote" } else { "ui" };
+    crate::api::handle(&app, req, &format!("{origin}:{label}"), false).await
 }
 
 fn redirect(to: &str) -> Response<Body> {

@@ -534,6 +534,55 @@ fn system_view(app: &App) -> Value {
 }
 
 /// Route the request. `actor` identifies who is acting, for the audit trail.
+/// Forward to the root helper (ADR-0004). Values pass through memory only.
+async fn env_request(
+    req: Request<Incoming>,
+    segs: &[&str],
+    actor: &str,
+) -> Result<Value, ApiError> {
+    // A password over the internet must not be enough to read every secret on the host.
+    if actor.starts_with("ui-remote:") {
+        return Err(ApiError::new(
+            403,
+            "environment files are not available to remote sessions",
+            "Open the UI through an SSH tunnel (ssh -L 9180:127.0.0.1:9180).",
+        ));
+    }
+    let plain = |s: &&str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !segs.iter().all(plain) {
+        return Err(ApiError::not_found("environment file"));
+    }
+    let method = req.method().clone();
+    let mut body = if method == Method::GET {
+        json!({})
+    } else {
+        body_json::<Value>(req).await?
+    };
+    if !body.is_object() {
+        body = json!({});
+    }
+    body["actor"] = json!(actor);
+    let path = format!("/{}", segs.join("/"));
+    let socket = crate::envagent::socket_path();
+    match crate::admin::call(&socket, method, &path, Some(&body)).await {
+        Ok((status, v)) if status.is_success() => Ok(v),
+        Ok((status, v)) => Err(ApiError::new(
+            status.as_u16(),
+            v["error"].as_str().unwrap_or("request failed").to_string(),
+            "",
+        )),
+        Err(_) => Err(ApiError::new(
+            503,
+            "the environment helper is not running",
+            "On the server run: sudo edge env install",
+        )),
+    }
+}
+
 pub async fn handle(
     app: &Arc<App>,
     req: Request<Incoming>,
@@ -551,6 +600,7 @@ pub async fn handle(
     let qs = query(&req);
     let actor = actor.to_string();
     let result: Result<Value, ApiError> = match (&method, segs.as_slice()) {
+        (_, ["api", "env", ..]) => env_request(req, &segs[1..], &actor).await,
         (&Method::GET, ["api", "status"]) => ok(status_view(app)),
         (&Method::GET, ["api", "overview"]) => ok(overview_view(app)),
         (&Method::GET, ["api", "routes"]) => ok(routes_view(app)),

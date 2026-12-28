@@ -293,3 +293,12 @@ Plugin ecosystem, cloud control plane, hosted SaaS, Kubernetes orchestration, a 
 | B-1103 | P0 | `max_body_bytes` (declared and chunked bodies) | done | same test |
 | B-1104 | P0 | `compress` for proxied responses | done-weak | `proxy::proxied_responses_are_compressed_when_asked`; streaming flush has no dedicated test; gzip only (Caddy also offers zstd) |
 | B-1105 | P0 | DNS-01 through Cloudflare, wildcard `tls = "auto"` | done-weak | `acme::dns01_issues_a_wildcard_and_removes_the_record` (Pebble and a fake Cloudflare API). Not run against real Cloudflare. Propagation is a fixed wait. |
+
+## M12: environment files (0.2.0-rc.5)
+
+| ID | P | Item | Status | Evidence |
+|---|---|---|---|---|
+| B-1201 | P0 | Byte-preserving `.env` parser and editor | done | `envfile::tests` |
+| B-1202 | P0 | Root helper with allowlist, stale-write refusal, backups, audit (ADR-0004) | done | `tests/env.rs` |
+| B-1203 | P0 | CLI, API and Environment screen | done-weak | CLI and API in `tests/env.rs`; the screen was driven once in Chromium, not yet in `ui-smoke.mjs`. Remote-session refusal has no test. |
+| B-1204 | P0 | Discovery of files and apply commands | done-weak | Parsing is unit-tested; apply commands have not been run against a real host. |
