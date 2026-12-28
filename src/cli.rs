@@ -33,6 +33,7 @@ Getting started:
   ui password [--remove]                 Set (or remove) the web UI password
 
 Variables (optional @appport/resolver integration; values are never printed):
+  vars connect --url URL [--env a,b]     Connect to Resolver (asks for an admin key once)
   vars status                            Is Resolver configured, reachable, and accepting Edge's key?
   vars list [--app A] [--env E]          Every application's variables across environments
   vars inspect <NAME> --app A            One variable in every environment
@@ -1133,6 +1134,23 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
     let sub = args.pos.get(1).map(|s| s.as_str()).unwrap_or("");
     let p = |i: usize| args.pos.get(i).map(|s| s.as_str());
     match sub {
+        "connect" => {
+            const USAGE: &str = "edge vars connect --url http://127.0.0.1:PORT [--env dev,prod]";
+            let url = need(args, "url", USAGE)?;
+            let environments: Vec<&str> = args
+                .get("env")
+                .map(|e| e.split(',').map(str::trim).collect())
+                .unwrap_or_default();
+            let admin_key = read_secret("Resolver admin key (used once, not stored): ")?;
+            let body = json!({"url": url, "admin_key": admin_key, "environments": environments});
+            let v = api_up(store, Method::POST, "/api/vars/connect", Some(body))?;
+            println!(
+                "Connected to {}. Edge's key (read, write; no reveal) is in {}.",
+                v["url"].as_str().unwrap_or(url),
+                v["api_key_file"].as_str().unwrap_or("")
+            );
+            Ok(())
+        }
         "status" => {
             let v = vars_op(store, Method::GET, &["status"], &[], Value::Null)?;
             if v["configured"] != true {
@@ -1361,7 +1379,7 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
             }
             Ok(())
         }
-        _ => Err("usage: edge vars status|list|inspect|set|unset|history|rollback|validate|export|exec|refs|target|rotate|grants (see `edge help`)".into()),
+        _ => Err("usage: edge vars connect|status|list|inspect|set|unset|history|rollback|validate|export|exec|refs|target|rotate|grants (see `edge help`)".into()),
     }
 }
 

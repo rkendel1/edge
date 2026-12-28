@@ -514,13 +514,7 @@ function statusPill(st) {
 }
 screens.vars = async (params) => {
   const st = await api("GET", "/api/vars/status");
-  if (!st.configured) {
-    render(h("h1", {}, "Variables"), h("div", { class: "panel" },
-      h("p", {}, h("strong", {}, "Resolver integration is not configured.")),
-      h("p", {}, "Edge works fully without it: routing, HTTPS, static sites and management are unaffected."),
-      h("p", { class: "muted" }, "To manage application variables centrally, connect Edge to an @appport/resolver instance by adding a [resolver] section (url, api_key_file) to the configuration (Settings → Advanced). Variable values and secrets stay in Resolver; Edge stores only the connection.")));
-    return;
-  }
+  if (!st.configured) return varsConnect();
   const health = h("div", { class: st.authenticated ? "notice ok" : "notice bad" },
     `Resolver ${st.url}: `, st.authenticated ? "connected" : (st.reachable ? "reachable, but Edge's key was refused" : "unreachable"),
     st.error ? h("div", { class: "small" }, st.error) : null, st.hint ? h("div", { class: "small" }, st.hint) : null,
@@ -536,6 +530,25 @@ screens.vars = async (params) => {
   if (tab === "grants") return varsGrants(body);
   return varsApps(body, st);
 };
+
+function varsConnect() {
+  const url = h("input", { type: "url", required: true, placeholder: "http://127.0.0.1:21020" });
+  const key = h("input", { type: "password", required: true, autocomplete: "off" });
+  const envs = h("input", { value: "dev, staging, prod" });
+  render(h("h1", {}, "Variables"), h("div", { class: "panel" },
+    h("p", {}, h("strong", {}, "Connect Resolver")),
+    h("p", { class: "muted" }, "Resolver stores your variable values and secrets. Edge uses the admin key once to create its own key (read and write, never reveal), then discards it."),
+    h("form", { onsubmit: async (ev) => {
+      ev.preventDefault();
+      const body = { url: url.value.trim(), admin_key: key.value.trim(), environments: envs.value.split(",").map((e) => e.trim()).filter(Boolean) };
+      const r = await act(ev.submitter, () => api("POST", "/api/vars/connect", body), "Connected");
+      if (r) { key.value = ""; screens.vars(new URLSearchParams()); }
+    } },
+      h("label", {}, "Resolver URL", url),
+      h("label", {}, "Resolver admin key", key),
+      h("label", {}, "Environments", envs),
+      h("div", { class: "actions" }, h("button", { class: "primary" }, "Connect")))));
+}
 
 async function varsApps(body, st) {
   const v = await api("GET", "/api/vars");

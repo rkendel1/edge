@@ -108,7 +108,7 @@ async fn works_without_resolver() {
     let (cookie, csrf) = login(&edge).await;
     let (st, v, _) = api(&edge, &cookie, &csrf, "GET", "/api/vars", None).await;
     assert_eq!(st, 409);
-    assert!(v["hint"].as_str().unwrap().contains("[resolver]"));
+    assert!(v["hint"].as_str().unwrap().contains("edge vars connect"));
     assert!(
         !edge.logs().to_lowercase().contains("resolver:"),
         "no resolver activity: {}",
@@ -548,4 +548,86 @@ async fn real_resolver_end_to_end() {
         !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("cannot reach Resolver")
     );
     assert_eq!(get(edge.http_port, "x", "/").await.text(), "still serving");
+}
+
+/// `edge vars connect`: an admin key is used once to create a limited key; nothing keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_creates_a_limited_key() {
+    let Some(r) = start_resolver("connect") else {
+        skip("connect_creates_a_limited_key");
+        return;
+    };
+    let dir = temp_dir("vars-connect");
+    let edge = Edge::configure(dir.clone(), "", &static_route(&dir)).spawn();
+    let connect = |key: &str| {
+        let mut child = Command::new(BIN)
+            .arg("--config")
+            .arg(&edge.config)
+            .args(["vars", "connect", "--url", &r.url, "--env", "dev,prod"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), key.as_bytes()).unwrap();
+        let o = child.wait_with_output().unwrap();
+        let text = [o.stdout, o.stderr].concat();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let key_file = edge.config.parent().unwrap().join("resolver.key");
+
+    // A key that may not administer Resolver changes nothing.
+    let reader = r.key("reader", &[(&["read"], "ref://dev/*")]);
+    let (ok, out) = connect(&reader);
+    assert!(!ok && out.contains("not an admin key"), "{out}");
+    assert!(!key_file.exists());
+    assert!(
+        !std::fs::read_to_string(&edge.config)
+            .unwrap()
+            .contains("[resolver]")
+    );
+
+    let (ok, out) = connect(&r.admin_key);
+    assert!(ok, "{out}");
+    let status = edge.cli_ok(&["vars", "status"]);
+    assert!(status.contains("authenticated: true"), "{status}");
+    edge.cli_ok(&[
+        "vars",
+        "set",
+        "DATABASE_URL",
+        "ref://prod/database/url",
+        "--app",
+        "web",
+        "--env",
+        "prod",
+    ]);
+
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&key_file).unwrap().permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o600);
+    let edge_key = std::fs::read_to_string(&key_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(edge_key, r.admin_key);
+    let grants = r.admin("resolver.grants", json!({})).to_string();
+    assert!(grants.contains("ref://prod/*"), "{grants}");
+
+    let (ok, again) = connect(&r.admin_key);
+    assert!(!ok && again.contains("already connected"), "{again}");
+
+    let audit = std::fs::read_to_string(edge.dir.join("state/audit.jsonl")).unwrap_or_default();
+    let kept = format!(
+        "{}{}{out}{again}{audit}",
+        edge.logs(),
+        std::fs::read_to_string(&edge.config).unwrap()
+    );
+    assert!(
+        !kept.contains(&r.admin_key) && !kept.contains(&edge_key),
+        "key leaked"
+    );
 }
