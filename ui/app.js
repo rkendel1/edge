@@ -429,6 +429,180 @@ screens.system = async () => {
   every(10000, draw);
 };
 
+// ---------- variables (optional Resolver integration) ----------
+const qp = (o) => new URLSearchParams(o).toString();
+function modal(title, ...body) {
+  const dlg = h("dialog", {}, h("h1", {}, title), ...body,
+    h("div", { class: "actions" }, h("button", { type: "button", onclick: () => { dlg.close(); dlg.remove(); } }, "Close")));
+  document.body.append(dlg);
+  dlg.showModal();
+  return dlg;
+}
+function statusPill(st) {
+  const map = { ok: "valid", missing: "failed", forbidden: "failed", revoked: "expired", invalid: "failed", unavailable: "pending", unset: "off", "no-mapping": "off" };
+  return h("span", { class: "pill " + ({ valid: "ok", failed: "bad", expired: "bad", pending: "warn", off: "off" }[map[st] || "off"]) }, st);
+}
+screens.vars = async (params) => {
+  const st = await api("GET", "/api/vars/status");
+  if (!st.configured) {
+    render(h("h1", {}, "Variables"), h("div", { class: "panel" },
+      h("p", {}, h("strong", {}, "Resolver integration is not configured.")),
+      h("p", {}, "Edge works fully without it: routing, HTTPS, static sites and management are unaffected."),
+      h("p", { class: "muted" }, "To manage application variables centrally, connect Edge to an @appport/resolver instance by adding a [resolver] section (url, api_key_file) to the configuration (Settings → Advanced). Variable values and secrets stay in Resolver; Edge stores only the connection.")));
+    return;
+  }
+  const health = h("div", { class: st.authenticated ? "notice ok" : "notice bad" },
+    `Resolver ${st.url}: `, st.authenticated ? "connected" : (st.reachable ? "reachable, but Edge's key was refused" : "unreachable"),
+    st.error ? h("div", { class: "small" }, st.error) : null, st.hint ? h("div", { class: "small" }, st.hint) : null,
+    !st.authenticated ? h("div", { class: "small" }, "Variables operations are unavailable until this is fixed. Existing mappings in Resolver are unchanged; nothing is served from a cache.") : null);
+  const tab = params.get("tab") || "apps";
+  const tabs = h("div", { class: "row" }, [["apps", "Applications"], ["refs", "References"], ["grants", "Grants"]].map(([k, t]) =>
+    h("a", { class: "link" + (k === tab ? " active-tab" : ""), href: `#/vars?tab=${k}` }, t)));
+  const body = h("div");
+  render(h("div", { class: "spread" }, h("h1", {}, "Variables"), tabs), health, body,
+    h("p", { class: "muted small" }, "Values and secrets are never shown here. Resolver authorizes every operation with its own grants and records every revision."));
+  if (!st.authenticated) return;
+  if (tab === "refs") return varsRefs(body, params.get("prefix") || "", st.vars_prefix);
+  if (tab === "grants") return varsGrants(body);
+  return varsApps(body, st);
+};
+
+async function varsApps(body, st) {
+  const v = await api("GET", "/api/vars");
+  const envs = v.environments;
+  const warn = Object.entries(v.environment_state || {}).filter(([, s]) => s.status !== "ok")
+    .map(([e, s]) => h("div", { class: "notice" }, `${e}: ${s.status}`, s.error ? ` (${s.error})` : ""));
+  const addBtn = h("button", { class: "primary", onclick: () => editVar(null, envs, () => varsApps(body, st)) }, "Add variable");
+  const apps = v.applications.map((a) => h("div", {},
+    h("div", { class: "spread" }, h("h2", {}, a.name),
+      h("div", { class: "row" }, envs.map((e) => a.mappings[e] ? h("button", { class: "link", onclick: () => mappingHistory(a.name, e, () => varsApps(body, st)) }, `${e} history (r${a.mappings[e].revision})`) : null),
+        h("button", { class: "link", onclick: () => testAccess(a.name, envs) }, "Test an app key"))),
+    h("div", { class: "table-wrap" }, h("table", { class: "stack" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Variable"), envs.map((e) => h("th", {}, e)))),
+      h("tbody", {}, a.variables.map((x) => h("tr", {},
+        h("td", {}, h("strong", { class: "mono" }, x.name)),
+        envs.map((e) => {
+          const c = x.environments[e] || { status: "unset" };
+          return h("td", { "data-label": e },
+            c.ref ? h("div", { class: "mono small" }, c.ref) : null,
+            statusPill(c.status), c.kind ? h("span", { class: "small muted" }, ` ${c.kind} r${c.revision}`) : null,
+            c.error ? h("div", { class: "small muted" }, c.error) : null,
+            h("div", {}, h("button", { class: "link", onclick: () => editVar({ app: a.name, name: x.name, env: e, ref: c.ref || "" }, envs, () => varsApps(body, st)) }, c.ref ? "Change" : "Set"),
+              c.ref ? h("button", { class: "link danger", onclick: (ev) => { if (confirm(`Remove ${x.name} from ${a.name} in ${e}? The mapping keeps its history in Resolver.`)) act(ev.target, () => api("DELETE", `/api/vars/apps/${a.name}/${e}/${x.name}`), "Removed").then(() => varsApps(body, st)); } }, "Remove") : null));
+        }))))))));
+  body.replaceChildren(...warn, h("div", { class: "spread" }, h("p", { class: "muted" }, `Mappings live in Resolver at ref://<environment>/${st.vars_prefix}/<application>.`), addBtn),
+    apps.length ? h("div", {}, apps) : h("div", { class: "panel" }, h("p", {}, "No application variables yet."), h("p", { class: "muted small" }, "CLI: edge vars set DATABASE_URL ref://prod/database/url --app myapp --env prod")));
+}
+
+function editVar(cur, envs, after) {
+  const f = {
+    app: h("input", { name: "app", value: cur ? cur.app : "", required: true, disabled: !!cur, placeholder: "storefront" }),
+    name: h("input", { name: "name", value: cur ? cur.name : "", required: true, disabled: !!cur, placeholder: "DATABASE_URL" }),
+    env: h("select", { name: "env", disabled: !!cur }, envs.map((e) => h("option", { value: e, selected: cur && cur.env === e }, e))),
+    ref: h("input", { name: "ref", value: cur ? cur.ref : "", required: true, placeholder: "ref://prod/database/url" }),
+  };
+  const status = h("div");
+  const dlg = h("dialog", {}, h("form", { onsubmit: async (ev) => {
+    ev.preventDefault();
+    try {
+      const r = await api("PUT", `/api/vars/apps/${f.app.value}/${f.env.value}/${f.name.value}`, { ref: f.ref.value.trim() });
+      toast(`${f.name.value} set (mapping revision ${r.revision})`); dlg.close(); dlg.remove(); after();
+    } catch (e) { status.replaceChildren(errorBox(e)); }
+  } },
+    h("h1", {}, cur ? `${cur.name} in ${cur.env}` : "Add variable"),
+    h("div", { class: "form-grid" }, h("label", {}, "Application", f.app), h("label", {}, "Environment", f.env)),
+    h("label", {}, "Variable name", f.name, h("div", { class: "help" }, "The name the application reads, e.g. DATABASE_URL.")),
+    h("label", {}, "Resolver reference", f.ref, h("div", { class: "help" }, "Only a ref:// reference. The value or secret stays in Resolver; Resolver rejects anything else.")),
+    status,
+    h("div", { class: "actions" }, h("button", { class: "primary" }, "Save"), h("button", { type: "button", onclick: () => { dlg.close(); dlg.remove(); } }, "Cancel"))));
+  document.body.append(dlg); dlg.showModal();
+}
+
+async function mappingHistory(app, env, after) {
+  const v = await api("GET", `/api/vars/apps/${app}/${env}/history`);
+  const dlg = modal(`${app} in ${env}: mapping history`,
+    h("p", { class: "mono small" }, v.mapping),
+    h("div", { class: "table-wrap" }, h("table", {}, h("tbody", {}, v.entries.slice().reverse().map((e) => h("tr", {},
+      h("td", {}, `r${e.revision}`), h("td", { class: "small" }, e.at, h("div", { class: "muted" }, e.reason || ""), h("div", { class: "muted mono" }, e.actor || "")),
+      h("td", { class: "small mono" }, Object.entries(e.variables).map(([k, r]) => h("div", {}, `${k} = ${r || "(not a reference)"}`))),
+      h("td", {}, h("button", { class: "link", onclick: (ev) => { if (confirm(`Roll ${app}/${env} back to revision ${e.revision}? Resolver records this as a new revision.`)) act(ev.target, () => api("POST", "/api/vars/ref/rollback", { ref: v.mapping, revision: e.revision }), "Rolled back").then(() => { dlg.close(); dlg.remove(); after(); }); } }, "Roll back to this"))))))));
+}
+
+function testAccess(app, envs) {
+  const env = h("select", {}, envs.map((e) => h("option", { value: e }, e)));
+  const key = h("input", { type: "password", autocomplete: "off", placeholder: "the application's Resolver API key" });
+  const out = h("div");
+  modal(`Test ${app}'s access`,
+    h("p", { class: "small muted" }, "Checks which mapped references this key may read, as Resolver decides. The key is used once and not stored. Reveal permission cannot be tested without revealing, so it is not."),
+    h("div", { class: "form-grid" }, h("label", {}, "Environment", env), h("label", {}, "Application key", key)),
+    h("div", { class: "actions" }, h("button", { class: "primary", onclick: async (ev) => {
+      try {
+        const r = await act(ev.target, () => api("POST", `/api/vars/apps/${app}/${env.value}/test`, { api_key: key.value }));
+        key.value = "";
+        out.replaceChildren(h("div", { class: "table-wrap" }, h("table", {}, h("tbody", {}, r.results.map((x) => h("tr", {}, h("td", { class: "mono" }, x.name), h("td", { class: "mono small" }, x.ref), h("td", {}, statusPill(x.read))))))));
+      } catch (e) { out.replaceChildren(errorBox(e)); }
+    } }, "Test")), out);
+}
+
+async function varsRefs(body, prefix, varsPrefix) {
+  const isMapping = (ref) => ref.split("/")[3] === varsPrefix && ref.split("/").length === 5;
+  const filter = h("input", { value: prefix, placeholder: "ref://prod/" });
+  const v = await api("GET", "/api/vars/refs" + (prefix ? "?" + qp({ prefix }) : ""));
+  body.replaceChildren(
+    h("form", { class: "row", onsubmit: (ev) => { ev.preventDefault(); location.hash = "#/vars?" + qp({ tab: "refs", prefix: filter.value }); } }, filter, h("button", {}, "Filter")),
+    h("div", { class: "table-wrap" }, h("table", { class: "stack" },
+      h("thead", {}, h("tr", {}, ["Reference", "Kind", "Revision", "State", "Updated", ""].map((t) => h("th", {}, t)))),
+      h("tbody", {}, v.refs.map((r) => h("tr", {},
+        h("td", { class: "mono" }, r.ref), h("td", { "data-label": "Kind" }, r.kind), h("td", { "data-label": "Revision" }, `r${r.revision}`),
+        h("td", { "data-label": "State" }, statusPill(r.state === "active" ? "ok" : r.state)), h("td", { class: "small", "data-label": "Updated" }, r.updated_at),
+        h("td", { class: "nowrap" },
+          h("button", { class: "link", onclick: () => refHistory(r.ref, () => varsRefs(body, prefix, varsPrefix)) }, "History"),
+          isMapping(r.ref) ? h("span", { class: "small muted" }, " variables mapping")
+            : r.kind === "secret" ? h("button", { class: "link", onclick: () => rotate(r.ref, () => varsRefs(body, prefix, varsPrefix)) }, "Rotate")
+            : ["value", "endpoint"].includes(r.kind) ? h("button", { class: "link", onclick: () => setTarget(r.ref, r.kind, () => varsRefs(body, prefix, varsPrefix)) }, "Set target") : null))))),
+      v.refs.length ? null : h("p", { class: "muted" }, "No references visible to Edge's key with this prefix.")));
+}
+
+async function refHistory(ref, after) {
+  const v = await api("GET", "/api/vars/ref/history?" + qp({ ref }));
+  const dlg = modal(`History: ${ref}`, h("p", { class: "small muted" }, "Values are not shown. Rolling back makes Resolver create a new revision equal to the chosen one."),
+    h("div", { class: "table-wrap" }, h("table", {}, h("tbody", {}, v.entries.slice().reverse().map((e) => h("tr", {},
+      h("td", {}, `r${e.revision}`), h("td", {}, e.action), h("td", { class: "small" }, e.at, h("div", { class: "muted" }, e.reason || ""), h("div", { class: "muted mono" }, e.actor || "")),
+      h("td", {}, h("button", { class: "link", onclick: (ev) => { if (confirm(`Roll ${ref} back to revision ${e.revision}?`)) act(ev.target, () => api("POST", "/api/vars/ref/rollback", { ref, revision: e.revision }), "Rolled back").then(() => { dlg.close(); dlg.remove(); after(); }); } }, "Roll back to this"))))))));
+}
+
+function rotate(ref, after) {
+  const secret = h("input", { type: "password", autocomplete: "new-password" });
+  const out = h("div");
+  modal(`Rotate ${ref}`, h("p", { class: "small muted" }, "The new secret goes straight to Resolver's vault. Edge does not store, log or return it."),
+    h("label", {}, "New secret", secret), out,
+    h("div", { class: "actions" }, h("button", { class: "primary", onclick: async (ev) => {
+      try { const r = await act(ev.target, () => api("POST", "/api/vars/ref/secret", { ref, secret: secret.value })); secret.value = ""; out.replaceChildren(h("div", { class: "notice ok" }, `Stored as revision ${r.revision}.`)); after(); }
+      catch (e) { secret.value = ""; out.replaceChildren(errorBox(e)); }
+    } }, "Rotate secret")));
+}
+
+function setTarget(ref, kind, after) {
+  const val = h("input", { autocomplete: "off", placeholder: kind === "endpoint" ? '{"url":"https://api.example.com"}' : "new value (text or JSON)" });
+  const out = h("div");
+  modal(`Set target: ${ref}`, h("p", { class: "small muted" }, "The current value is not shown. Resolver validates the new one against the reference's kind and schema."),
+    h("label", {}, "New target", val), out,
+    h("div", { class: "actions" }, h("button", { class: "primary", onclick: async (ev) => {
+      let value = val.value; try { value = JSON.parse(val.value); } catch (e) { /* plain text */ }
+      try { const r = await act(ev.target, () => api("POST", "/api/vars/ref/target", { ref, kind, value })); val.value = ""; out.replaceChildren(h("div", { class: "notice ok" }, `Revision ${r.revision}.`)); after(); }
+      catch (e) { out.replaceChildren(errorBox(e)); }
+    } }, "Save")));
+}
+
+async function varsGrants(body) {
+  try {
+    const v = await api("GET", "/api/vars/grants");
+    body.replaceChildren(h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, ["Subject", "Actions", "Pattern", "Created"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, v.grants.map((g) => h("tr", {}, h("td", { class: "mono small" }, g.subject), h("td", {}, g.actions.join(", ")), h("td", { class: "mono" }, g.pattern), h("td", { class: "small" }, g.created_at)))))),
+      h("p", { class: "muted small" }, "Grants are managed in Resolver (resolver grant / ungrant). They decide what every application and environment may read."));
+  } catch (e) { body.replaceChildren(errorBox(e)); }
+}
+
 // ---------- boot ----------
 $("#logout").addEventListener("click", async () => {
   try { await api("POST", "/api/logout"); } catch (e) { /* ignore */ }

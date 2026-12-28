@@ -96,3 +96,8 @@ dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; ma
 dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; }
 .nowrap { white-space: nowrap; }
+
+a.link.active-tab { font-weight: 600; text-decoration: underline; }
+dialog h2 { margin-top: 8px; }
+form.row { flex-wrap: nowrap; margin-bottom: 10px; }
+form.row input { flex: 1; }

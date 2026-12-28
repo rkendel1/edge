@@ -56,6 +56,7 @@ Try the Let's Encrypt staging CA first with `sudo edge install --staging`, to av
 | Static files | Index files, SPA fallback, optional directory listings, ETag/Last-Modified/304, Range requests, gzip (on the fly, cached) and precompressed `.br`/`.gz`, traversal and symlink-escape protection |
 | Operations | Zero-downtime config reload, graceful shutdown, versioned config with rollback, audit trail, health/status/logs, verified binary upgrade with automatic rollback, systemd hardening |
 | Management | CLI and embedded web UI over the **same** management API; the UI listens on localhost only, needs authentication, and allows remote access only through an explicit HTTPS domain plus a password |
+| Variables (optional) | Central per-application, per-environment variable mappings stored in [@appport/resolver](https://github.com/rkendel1/resolver): browse, set, history, rollback, secret rotation and permission tests. Values and secrets never pass through Edge's UI, logs or storage. Edge works fully without it ([docs/variables.md](docs/variables.md)) |
 
 ## Management UI
 
@@ -91,6 +92,7 @@ These are numbers from one machine, not universal claims. Run `bench/run.sh` on 
 - [Configuration reference](docs/configuration.md), including reverse proxy, static files, domains and HTTPS
 - [CLI reference](docs/cli.md)
 - [Management UI](docs/management-ui.md)
+- [Variables via @appport/resolver (optional)](docs/variables.md)
 - [Operations and troubleshooting](docs/operations.md)
 - [Security](docs/security.md)
 - [Architecture](docs/architecture.md) and decision records in [docs/adr/](docs/adr/)

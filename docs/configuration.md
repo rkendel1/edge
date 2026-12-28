@@ -70,6 +70,18 @@ upstreams = ["http://127.0.0.1:9000"]
 
 Changes to `http_port`, `https_port`, `bind`, `state_dir`, `max_connections` or `ui_listen` need a restart. `edge reload` says so. Everything else applies on reload.
 
+## `[resolver]` (optional)
+
+Connects the Variables feature to an @appport/resolver instance. Omit it and nothing about Resolver runs. See [variables.md](variables.md).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `url` | required | Resolver origin, such as `https://resolver.internal:4300` |
+| `api_key_file` | required | File containing Edge's Resolver API key (mode 0600, owned by the `edge` user). The key itself never goes in this file. A missing or unreadable file is reported as integration health, not as a startup error. |
+| `environments` | `["dev", "staging", "prod"]` | Environments shown side by side, each a reference namespace (`ref://<env>/…`) |
+| `vars_prefix` | `vars` | Mappings live at `ref://<env>/<vars_prefix>/<application>` |
+| `timeout_secs` | 10 | Per-call timeout (1–120) |
+
 ## `[[route]]`
 
 | Key | Meaning |

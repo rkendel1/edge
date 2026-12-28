@@ -32,6 +32,26 @@ Getting started:
   ui                                     Print a one-time login link for the web UI
   ui password [--remove]                 Set (or remove) the web UI password
 
+Variables (optional @appport/resolver integration; values are never printed):
+  vars status                            Is Resolver configured, reachable, and accepting Edge's key?
+  vars list [--app A] [--env E]          Every application's variables across environments
+  vars inspect <NAME> --app A            One variable in every environment
+  vars set <NAME> <ref://...> --app A --env E    Map a variable to a Resolver reference
+  vars unset <NAME> --app A --env E      Remove a variable from an environment's mapping
+  vars history [<NAME>] --app A --env E  Revisions of the variable's reference (or of the mapping)
+  vars rollback <ref://...> <REVISION>   Roll a reference (or mapping) back, via Resolver
+  vars validate [--app A] [--env E] [--key-file F]
+                                         Report missing/forbidden/revoked references; with
+                                         --key-file, test what that application key may read
+  vars export --app A --env E [--format dotenv|json]
+                                         The mapping (names -> ref://), for other runtimes
+  vars exec --app A --env E --key-file F -- <command> [args]
+                                         Resolve with the app's own key at process start, then run it
+  vars refs [PREFIX]                     Browse Resolver references (metadata only)
+  vars target <ref://...> --kind value|endpoint --value JSON   Set a reference's target
+  vars rotate <ref://...>                Create or rotate a secret (read from stdin, never echoed)
+  vars grants                            Resolver grants (needs admin on Edge's key)
+
 Routes and certificates:
   route list                             Show routes with health and HTTPS state
   route update <name> [options]          Change a route: --port P | --upstream U (repeatable),
@@ -693,6 +713,11 @@ fn fmt_bytes(n: u64) -> String {
 }
 
 pub fn main(raw: Vec<String>) -> Result<(), String> {
+    // Everything after a bare `--` is a command line for `vars exec`, not edge options.
+    let (raw, child): (Vec<String>, Vec<String>) = match raw.iter().position(|a| a == "--") {
+        Some(i) => (raw[..i].to_vec(), raw[i + 1..].to_vec()),
+        None => (raw, Vec::new()),
+    };
     let args = Args::parse(raw)?;
     let store = ConfigStore::new(config_path(&args));
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("help");
@@ -724,6 +749,7 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "config" => cmd_config(&args, &store),
         "logs" => cmd_logs(&args, &store),
         "ui" => cmd_ui(&args, &store),
+        "vars" => cmd_vars(&args, &store, child),
         "validate" => {
             let cfg = store.load()?;
             cfg.validate_deep().map_err(|errs| {
@@ -824,5 +850,308 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         },
         "rollback" => crate::ops::rollback(&args, &store),
         other => Err(format!("unknown command {other:?}. Run `edge help`.")),
+    }
+}
+
+// ---------- vars ----------
+
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// One Variables operation: through the running server's API, or (server stopped) the same
+/// dispatcher run in this process against Resolver directly.
+fn vars_op(
+    store: &ConfigStore,
+    method: Method,
+    rest: &[&str],
+    query: &[(&str, &str)],
+    body: Value,
+) -> Result<Value, String> {
+    let qs: String = query
+        .iter()
+        .map(|(k, v)| format!("{k}={}", pct(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let path = format!(
+        "/api/vars/{}{}",
+        rest.iter().map(|s| pct(s)).collect::<Vec<_>>().join("/"),
+        if qs.is_empty() {
+            String::new()
+        } else {
+            format!("?{qs}")
+        }
+    );
+    let path = path.replace("/api/vars/?", "/api/vars?");
+    let path = if rest.is_empty() {
+        path.trim_end_matches('/').to_string()
+    } else {
+        path
+    };
+    let send = if method == Method::GET || method == Method::DELETE {
+        None
+    } else {
+        Some(body.clone())
+    };
+    if let Some(v) = api(store, method.clone(), &path, send)? {
+        return Ok(v);
+    }
+    let cfg = store.load()?;
+    let client = cfg
+        .resolver
+        .as_ref()
+        .map(crate::resolver::ResolverClient::new);
+    let qv: Vec<(String, String)> = query
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let audit = |a: &str, t: &str, r: &Result<(), &manage::ApiError>| {
+        manage::audit(store, "cli-offline", a, t, r)
+    };
+    block_on(crate::api::vars_dispatch(
+        client.as_ref(),
+        &method,
+        rest,
+        &qv,
+        body,
+        "cli-offline",
+        &audit,
+    ))
+    .map_err(|e| e.to_string())
+}
+
+fn need<'a>(args: &'a Args, k: &str, usage: &str) -> Result<&'a str, String> {
+    args.get(k)
+        .ok_or_else(|| format!("--{k} is required. Usage: {usage}"))
+}
+
+fn cell_text(c: &Value) -> String {
+    match c["status"].as_str().unwrap_or("?") {
+        "unset" => "-".into(),
+        "ok" => format!(
+            "{}  {} r{}",
+            c["ref"].as_str().unwrap_or(""),
+            c["kind"].as_str().unwrap_or(""),
+            c["revision"]
+        ),
+        st => format!("{}  {st}", c["ref"].as_str().unwrap_or("(no ref)")),
+    }
+}
+
+fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), String> {
+    let sub = args.pos.get(1).map(|s| s.as_str()).unwrap_or("");
+    let p = |i: usize| args.pos.get(i).map(|s| s.as_str());
+    match sub {
+        "status" => {
+            let v = vars_op(store, Method::GET, &["status"], &[], Value::Null)?;
+            if v["configured"] != true {
+                println!("{}\n{}", v["message"].as_str().unwrap_or(""), v["hint"].as_str().unwrap_or(""));
+                return Ok(());
+            }
+            println!("Resolver: {}", v["url"].as_str().unwrap_or(""));
+            println!("  reachable:     {}", v["reachable"]);
+            println!("  authenticated: {}", v["authenticated"]);
+            println!("  environments:  {}", v["environments"].as_array().map(|a| a.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default());
+            if let Some(e) = v["error"].as_str() {
+                println!("  error: {e}\n  hint:  {}", v["hint"].as_str().unwrap_or(""));
+                return Err("Resolver integration is not healthy".into());
+            }
+            Ok(())
+        }
+        "list" | "validate" => {
+            let v = vars_op(store, Method::GET, &[], &[], Value::Null)?;
+            let app_f = args.get("app");
+            let env_f = args.get("env");
+            if sub == "validate" {
+                if let Some(kf) = args.get("key-file") {
+                    let usage = "edge vars validate --app A --env E --key-file F";
+                    let (app, env) = (need(args, "app", usage)?, need(args, "env", usage)?);
+                    let key = std::fs::read_to_string(kf).map_err(|e| format!("{kf}: {e}"))?;
+                    let t = vars_op(store, Method::POST, &["apps", app, env, "test"], &[], json!({"api_key": key.trim()}))?;
+                    let mut ok = true;
+                    for r in t["results"].as_array().cloned().unwrap_or_default() {
+                        let good = r["read"] == "ok";
+                        ok &= good;
+                        println!("{} {:<24} {}  read: {}", if good { "OK  " } else { "FAIL" }, r["name"].as_str().unwrap_or(""), r["ref"].as_str().unwrap_or(""), r["read"].as_str().unwrap_or(""));
+                    }
+                    println!("note: {}", t["note"].as_str().unwrap_or(""));
+                    return if ok { Ok(()) } else { Err("the application key cannot read every mapped reference".into()) };
+                }
+            }
+            for (env, st) in v["environment_state"].as_object().cloned().unwrap_or_default() {
+                if st["status"] != "ok" && env_f.is_none_or(|e| e == env) {
+                    eprintln!("warning: environment {env}: {} ({})", st["status"].as_str().unwrap_or(""), st["error"].as_str().unwrap_or(""));
+                }
+            }
+            let envs: Vec<String> = v["environments"].as_array().cloned().unwrap_or_default().iter().filter_map(|e| e.as_str().map(str::to_string)).filter(|e| env_f.is_none_or(|f| f == e)).collect();
+            let mut problems = 0;
+            let mut rows = 0;
+            for a in v["applications"].as_array().cloned().unwrap_or_default() {
+                let app = a["name"].as_str().unwrap_or("");
+                if app_f.is_some_and(|f| f != app) {
+                    continue;
+                }
+                for var in a["variables"].as_array().cloned().unwrap_or_default() {
+                    for env in &envs {
+                        let c = &var["environments"][env];
+                        let st = c["status"].as_str().unwrap_or("?");
+                        if st == "unset" && sub == "list" {
+                            continue;
+                        }
+                        let bad = !matches!(st, "ok" | "unset");
+                        problems += bad as usize;
+                        if sub == "list" || bad {
+                            rows += 1;
+                            println!("{:<18} {:<26} {:<10} {}", app, var["name"].as_str().unwrap_or(""), env, cell_text(c));
+                        }
+                    }
+                }
+            }
+            if sub == "list" && rows == 0 {
+                println!("No variables{}. Add one with: edge vars set NAME ref://<env>/... --app APP --env ENV", app_f.map(|a| format!(" for {a}")).unwrap_or_default());
+            }
+            if sub == "validate" {
+                if problems > 0 {
+                    return Err(format!("{problems} mapped reference(s) are missing, forbidden, revoked or invalid"));
+                }
+                println!("All mapped references resolve (read access with Edge's key).");
+            }
+            Ok(())
+        }
+        "inspect" => {
+            let usage = "edge vars inspect NAME --app A";
+            let name = p(2).ok_or(usage)?;
+            let v = vars_op(store, Method::GET, &["apps", need(args, "app", usage)?, name], &[], Value::Null)?;
+            println!("{} ({})", name, v["application"].as_str().unwrap_or(""));
+            for env in v["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|e| e.as_str()) {
+                let c = &v["environments"][env];
+                println!("  {:<10} {}", env, cell_text(c));
+                if let Some(e) = c["error"].as_str() {
+                    println!("             {e}");
+                }
+            }
+            Ok(())
+        }
+        "set" | "unset" => {
+            let usage = if sub == "set" { "edge vars set NAME ref://... --app A --env E" } else { "edge vars unset NAME --app A --env E" };
+            let name = p(2).ok_or(usage)?;
+            let (app, env) = (need(args, "app", usage)?, need(args, "env", usage)?);
+            let v = if sub == "set" {
+                let r = p(3).ok_or(usage)?;
+                vars_op(store, Method::PUT, &["apps", app, env, name], &[], json!({ "ref": r }))?
+            } else {
+                vars_op(store, Method::DELETE, &["apps", app, env, name], &[], Value::Null)?
+            };
+            println!("{} ({} in {env}): {} is now revision {}", v["action"].as_str().unwrap_or(sub), app, v["mapping"].as_str().unwrap_or(""), v["revision"]);
+            Ok(())
+        }
+        "history" => {
+            let usage = "edge vars history [NAME] --app A --env E";
+            let (app, env) = (need(args, "app", usage)?, need(args, "env", usage)?);
+            match p(2) {
+                None => {
+                    let v = vars_op(store, Method::GET, &["apps", app, env, "history"], &[], Value::Null)?;
+                    println!("Mapping {}", v["mapping"].as_str().unwrap_or(""));
+                    for e in v["entries"].as_array().cloned().unwrap_or_default() {
+                        println!("  r{:<4} {:<10} {}  {}  ({})", e["revision"], e["action"].as_str().unwrap_or(""), e["at"].as_str().unwrap_or(""), e["reason"].as_str().unwrap_or(""), e["actor"].as_str().unwrap_or(""));
+                        for (k, r) in e["variables"].as_object().cloned().unwrap_or_default() {
+                            println!("         {k} = {}", r.as_str().unwrap_or("(not a reference)"));
+                        }
+                    }
+                }
+                Some(name) => {
+                    let i = vars_op(store, Method::GET, &["apps", app, name], &[], Value::Null)?;
+                    let r = i["environments"][env]["ref"].as_str().ok_or(format!("{name} is not mapped for {app} in {env}"))?.to_string();
+                    let v = vars_op(store, Method::GET, &["ref", "history"], &[("ref", &r)], Value::Null)?;
+                    println!("{name} ({app}, {env}) -> {r}");
+                    for e in v["entries"].as_array().cloned().unwrap_or_default() {
+                        println!("  r{:<4} {:<10} {}  {}  ({})", e["revision"], e["action"].as_str().unwrap_or(""), e["at"].as_str().unwrap_or(""), e["reason"].as_str().unwrap_or(""), e["actor"].as_str().unwrap_or(""));
+                    }
+                    println!("(values are not shown; use Resolver's own tools, which record every reveal)");
+                }
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let usage = "edge vars rollback ref://... REVISION";
+            let (r, rev) = (p(2).ok_or(usage)?, p(3).ok_or(usage)?);
+            let rev: u64 = rev.parse().map_err(|_| usage.to_string())?;
+            let v = vars_op(store, Method::POST, &["ref", "rollback"], &[], json!({"ref": r, "revision": rev}))?;
+            println!("{r}: rolled back to revision {rev} (new revision {})", v["revision"]);
+            Ok(())
+        }
+        "export" => {
+            let usage = "edge vars export --app A --env E [--format dotenv|json]";
+            let (app, env) = (need(args, "app", usage)?, need(args, "env", usage)?);
+            let v = vars_op(store, Method::GET, &["apps", app, env, "export"], &[], Value::Null)?;
+            let m = v["variables"].as_object().cloned().unwrap_or_default();
+            match args.get("format").unwrap_or("dotenv") {
+                "json" => println!("{}", serde_json::to_string_pretty(&m).unwrap()),
+                "dotenv" => {
+                    for (k, r) in m {
+                        println!("{k}={}", r.as_str().unwrap_or(""));
+                    }
+                }
+                f => return Err(format!("unknown format {f:?} (dotenv or json)")),
+            }
+            Ok(())
+        }
+        "exec" => {
+            let usage = "edge vars exec --app A --env E --key-file F -- command [args]";
+            let (app, env, kf) = (need(args, "app", usage)?, need(args, "env", usage)?, need(args, "key-file", usage)?);
+            let Some((cmd, cmd_args)) = child.split_first() else { return Err(usage.into()) };
+            let cfg = store.load()?;
+            let rc = cfg.resolver.as_ref().ok_or("Resolver integration is not configured ([resolver] section)")?;
+            let key = std::fs::read_to_string(kf).map_err(|e| format!("{kf}: {e}"))?;
+            let c = crate::resolver::ResolverClient::new(rc);
+            let vals = block_on(crate::vars::resolve_for_exec(&c, env, app, key.trim())).map_err(|e| format!("{}\nhint: {}", e.error, e.hint))?;
+            eprintln!("edge: starting {cmd} with {} variables from {app}/{env} (values resolved at start; restart to pick up changes)", vals.len());
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(cmd).args(cmd_args).envs(vals).exec();
+            Err(format!("cannot run {cmd}: {err}"))
+        }
+        "refs" => {
+            let q: Vec<(&str, &str)> = p(2).map(|x| vec![("prefix", x)]).unwrap_or_default();
+            let v = vars_op(store, Method::GET, &["refs"], &q, Value::Null)?;
+            println!("{:<48} {:<9} {:<5} {:<8} UPDATED", "REFERENCE", "KIND", "REV", "STATE");
+            for r in v["refs"].as_array().cloned().unwrap_or_default() {
+                println!("{:<48} {:<9} {:<5} {:<8} {}", r["ref"].as_str().unwrap_or(""), r["kind"].as_str().unwrap_or(""), r["revision"], r["state"].as_str().unwrap_or(""), r["updated_at"].as_str().unwrap_or(""));
+            }
+            Ok(())
+        }
+        "target" => {
+            let usage = "edge vars target ref://... --kind value|endpoint --value JSON";
+            let r = p(2).ok_or(usage)?;
+            let raw = need(args, "value", usage)?;
+            let value: Value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
+            let v = vars_op(store, Method::POST, &["ref", "target"], &[], json!({"ref": r, "kind": args.get("kind").unwrap_or("value"), "value": value}))?;
+            println!("{r}: revision {}", v["revision"]);
+            Ok(())
+        }
+        "rotate" => {
+            let r = p(2).ok_or("usage: edge vars rotate ref://...  (the secret is read from stdin)")?;
+            let material = read_secret(&format!("New secret for {r}: "))?;
+            let v = vars_op(store, Method::POST, &["ref", "secret"], &[], json!({"ref": r, "secret": material}))?;
+            println!("{r}: secret stored by Resolver as revision {}", v["revision"]);
+            Ok(())
+        }
+        "grants" => {
+            let v = vars_op(store, Method::GET, &["grants"], &[], Value::Null)?;
+            println!("{:<38} {:<26} PATTERN", "SUBJECT", "ACTIONS");
+            for g in v["grants"].as_array().cloned().unwrap_or_default() {
+                let acts = g["actions"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+                println!("{:<38} {:<26} {}", g["subject"].as_str().unwrap_or(""), acts, g["pattern"].as_str().unwrap_or(""));
+            }
+            Ok(())
+        }
+        _ => Err("usage: edge vars status|list|inspect|set|unset|history|rollback|validate|export|exec|refs|target|rotate|grants (see `edge help`)".into()),
     }
 }

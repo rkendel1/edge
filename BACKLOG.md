@@ -22,7 +22,7 @@ Decisions are recorded in [docs/adr/](docs/adr/):
 - ADR-0001: Rust, hyper, rustls/aws-lc-rs, instant-acme; a TOML file is the config authority.
 - ADR-0002: one management API serving both the CLI and the UI, the UI security model, and the service identity.
 
-**How to verify everything locally:** `cargo test` runs 34 unit tests and 34 integration tests. The ACME tests use Pebble; set `EDGE_REQUIRE_PEBBLE=1` to fail instead of skip when it's missing. For the browser test: `node scripts/ui-smoke.mjs target/debug/edge`.
+**How to verify everything locally:** `cargo test` (set `RESOLVER_BIN` and `EDGE_REQUIRE_RESOLVER=1` to require the real-Resolver tests) runs 34 unit tests and 34 integration tests. The ACME tests use Pebble; set `EDGE_REQUIRE_PEBBLE=1` to fail instead of skip when it's missing. For the browser test: `node scripts/ui-smoke.mjs target/debug/edge`.
 
 **Last full run (2026-12-28):** all 68 tests pass, the browser smoke test passes, and `cargo clippy --all-targets -- -D warnings` is clean.
 
@@ -137,6 +137,51 @@ Decisions are recorded in [docs/adr/](docs/adr/):
 | B-808 | P1 | Update check (`<release_url>/latest` redirect) | done-weak | Version comparison is unit-tested. There's no published release to check against yet. |
 | B-809 | P1 | Route-specific logs beyond access lines | done-weak | Filtering covers entries tagged with the route and messages that mention its upstreams, domains or root. That heuristic can include unrelated lines that mention the same upstream. |
 
+
+## M9: centralized variables via @appport/resolver (optional integration, ADR-0003)
+
+**Architecture:**
+
+- **Resolver owns** values, secrets, revisions, grants, authorization and live resolution.
+- **Edge owns** the management interface, the mapping convention (`ref://<env>/vars/<app>`, schema-restricted to `ref://` strings), status views, an export contract, and a process-start launcher.
+- **Applications own** their variable names.
+- **Independence:** no `[resolver]` section means no Resolver code path runs. No Node.js, AppPort or Boundry code is linked; the client is Rust over the existing hyper and rustls stack.
+
+**Security requirements** (all tested in `tests/vars.rs` against a real Resolver 0.4.3):
+
+- Edge never shows, returns, logs, audits or persists values or secret material, including `value` references.
+- Edge has no reveal operation, and its own key needs no `reveal` grant.
+- Mutations require the authenticated management API (session plus CSRF, or the root-only socket) and are audited without values.
+- Resolver's grants enforce environment separation.
+- Mistaken input, such as a value instead of a `ref://`, is never echoed.
+- If Resolver is unavailable, Edge reports it explicitly and never substitutes stale values.
+
+**Discovery evidence:** ADR-0003, docs/integrations/resolver-protocol.md. The wire protocol, authorization, schema enforcement and secret metadata were all observed on a real instance.
+
+| ID | P | Item | Deps | Status | Evidence |
+|---|---|---|---|---|---|
+| B-901 | P0 | Integration discovery and ADR-0003 (protocol, authorization, consumers, remote management, gaps) | — | done | ADR-0003; protocol doc |
+| B-902 | P0 | `[resolver]` config (url, api_key_file, environments, vars_prefix, timeout), validated; a missing key file is health, not a startup failure | B-901 | done | config validation; `unreachable_resolver_degrades_gracefully` |
+| B-903 | P0 | Rust AppPort HTTP client (`src/resolver.rs`): envelopes, error classification, hints, no body logging, no caching | B-902 | done | e2e test against real Resolver |
+| B-904 | P0 | Variables operations (`src/vars.rs`): overview, inspect, set/unset, mapping and reference history, rollback, list refs, set target, rotate secret, grants, access test, export, exec resolution; values stripped by `meta()` | B-903 | done | `vars::tests` (2), `real_resolver_end_to_end` |
+| B-905 | P0 | Management API `/api/vars/*` via one `vars_dispatch`, shared by the API and the offline CLI; audit without values | B-904 | done | e2e (UI-API writes, CLI writes and audit contents) |
+| B-906 | P0 | CLI `edge vars …` (status, list, inspect, set, unset, history, rollback, validate, export, exec, refs, target, rotate, grants) | B-905 | done | e2e test; manual run against a real Resolver (exec fails closed on a missing reference; the prod key is denied dev) |
+| B-907 | P0 | UI Variables screen: Applications matrix, References, Grants; not-configured and unhealthy states | B-905 | done-weak | Browser smoke test covers the not-configured state. The configured screens were checked visually in Chromium against a real Resolver (no console errors other than the expected 403 on Grants without `admin`), but **the configured-state UI flows aren't automated yet** (B-912). |
+| B-908 | P0 | Environment-specific mappings, with Resolver-enforced separation | B-904 | done | e2e: dev and prod refs differ; a dev-only key is `forbidden` on prod; the prod app key is refused the dev mapping |
+| B-909 | P0 | Graceful degradation: no config; configured but unreachable; Resolver stops mid-run | B-905 | done | `works_without_resolver`, `unreachable_resolver_degrades_gracefully`, e2e tail |
+| B-910 | P0 | No-leak guarantee | B-904 | done | e2e asserts that sentinel secrets, a password-bearing value and all API keys appear in none of: CLI and API output, server log, audit trail, config, state files. **This test found and fixed a real leak:** a rejected mistaken input was echoed into the audit trail and log. |
+| B-911 | P1 | Persistence across Edge restart | B-905 | done | e2e (mappings live in Resolver) |
+| B-912 | P1 | Automate configured-state Variables UI flows in the browser test (needs Node Resolver in the UI CI job) | B-907 | todo | |
+| B-913 | P1 | Edit grants from Edge (`resolver.grant` / `ungrant`) | B-904 | deferred | Grants are Resolver's security model; viewing is enough for v1 (ADR-0003 RQ-4) |
+| B-914 | P2 | Live-update helper for apps that can't embed the resolver client (e.g. restart on mapping change via `resolver.watch`) | B-906 | todo | Watch is available over HTTP as an SSE subscription (AppPort `/events`), but Edge doesn't use it yet. Must never claim live OS-env mutation. |
+
+**Integration requirements for Resolver** (not worked around in Edge):
+
+- **RQ-1:** test `reveal` permission without revealing.
+- **RQ-2:** paging for `resolver.list`.
+- **RQ-3:** dry-run `put`.
+- **RQ-4:** roles or groups for grants.
+
 ## Reproducibility (B-507)
 
 Two clean `cargo zigbuild --locked --release --target x86_64-unknown-linux-musl` builds of the same commit, in separate target directories, with the `release.sh` flags (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`):
@@ -176,6 +221,8 @@ Plugin ecosystem, cloud control plane, hosted SaaS, Kubernetes orchestration, a 
 - **Validation scope.** Each config change is validated against the whole file. If an unrelated route's static root was deleted, changes are refused until it's fixed (the error names the route).
 
 ## Next tasks (in order)
+
+0. **B-509:** publishing v0.1.0 was approved by the owner on 2026-12-28. The tag push was refused by this session's git proxy (HTTP 403), and creating it through the GitHub API needs explicit permission in the session. `d769f42` is CI-green and ready to tag.
 
 1. **B-509:** first tagged release, v0.1.0. This needs the owner's go-ahead because it publishes artifacts. It unblocks verifying B-504, B-808 and B-402's download path.
 2. **B-410:** real systemd VM test of install, upgrade, rollback, the UI upgrade helper (B-807) and the unit hardening.

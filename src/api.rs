@@ -726,6 +726,10 @@ pub async fn handle(
             })
         }
         (&Method::POST, ["api", "ui", "login-link"]) if is_cli => crate::ui::mint_login_link(app),
+        (_, ["api", "vars", rest @ ..]) => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            vars_api(app, req, &rest, &qs, &actor).await
+        }
         _ => Err(ApiError::new(
             404,
             format!("no API endpoint {method} {path}"),
@@ -736,4 +740,175 @@ pub async fn handle(
         Ok(v) => json_response(StatusCode::OK, &v),
         Err(e) => error_response(&e),
     }
+}
+
+// ---------- Variables (Resolver integration, ADR-0003) ----------
+
+impl From<crate::vars::VarsError> for ApiError {
+    fn from(e: crate::vars::VarsError) -> ApiError {
+        ApiError::new(e.status, e.error, e.hint)
+    }
+}
+
+fn not_configured() -> ApiError {
+    ApiError::new(
+        409,
+        "Resolver integration is not configured",
+        "Edge works fully without it. To manage variables centrally, add a [resolver] section (url, api_key_file); see docs/variables.md.",
+    )
+}
+
+/// Records a Variables mutation: (action, target, outcome). Never given values.
+pub type VarsAudit<'a> = dyn Fn(&str, &str, &Result<(), &ApiError>) + Sync + 'a;
+
+/// Route one Variables operation. Shared by the management API (daemon) and the CLI when the
+/// daemon is not running, so both run exactly the same operations. `audit` is called for every
+/// mutation with the action and target (never values).
+pub async fn vars_dispatch(
+    c: Option<&crate::resolver::ResolverClient>,
+    method: &Method,
+    rest: &[&str],
+    qs: &[(String, String)],
+    body: Value,
+    actor: &str,
+    audit: &VarsAudit<'_>,
+) -> Result<Value, ApiError> {
+    use crate::vars;
+    if (method, rest) == (&Method::GET, ["status"].as_slice()) {
+        return Ok(vars::status(c).await);
+    }
+    let Some(c) = c else {
+        return Err(not_configured());
+    };
+    let audited = |action: &str, target: &str, r: Result<Value, ApiError>| {
+        audit(action, target, &r.as_ref().map(|_| ()));
+        r
+    };
+    match (method, rest) {
+        (&Method::GET, []) => Ok(vars::overview(c).await?),
+        (&Method::GET, ["apps", app_name, name]) => Ok(vars::inspect(c, app_name, name).await?),
+        (&Method::PUT, ["apps", app_name, env, name]) => {
+            let target = body["ref"].as_str().unwrap_or("").to_string();
+            let r = vars::set_var(c, env, app_name, name, Some(&target), actor)
+                .await
+                .map_err(ApiError::from);
+            // Input that is not a reference may be a value pasted by mistake: never echo it.
+            let shown = if crate::config::valid_ref(&target) {
+                target.as_str()
+            } else {
+                "(rejected input: not a reference)"
+            };
+            audited(
+                "set variable",
+                &format!("{app_name}/{env}/{name} -> {shown}"),
+                r,
+            )
+        }
+        (&Method::DELETE, ["apps", app_name, env, name]) => {
+            let r = vars::set_var(c, env, app_name, name, None, actor)
+                .await
+                .map_err(ApiError::from);
+            audited("unset variable", &format!("{app_name}/{env}/{name}"), r)
+        }
+        (&Method::GET, ["apps", app_name, env, "history"]) => {
+            Ok(vars::mapping_history(c, env, app_name).await?)
+        }
+        (&Method::GET, ["apps", app_name, env, "export"]) => {
+            let m = vars::export(c, env, app_name).await?;
+            Ok(json!({"application": app_name, "environment": env, "variables": m}))
+        }
+        (&Method::POST, ["apps", app_name, env, "test"]) => {
+            // The key is used for this one check and dropped: never stored, logged or audited.
+            let key = body["api_key"].as_str().unwrap_or("").trim().to_string();
+            if key.is_empty() {
+                return Err(ApiError::bad(
+                    "api_key is required",
+                    "Give the application's Resolver API key; it is used once and not kept.",
+                ));
+            }
+            Ok(vars::test_access(c, env, app_name, &key).await?)
+        }
+        (&Method::GET, ["refs"]) => Ok(vars::list_refs(c, q(qs, "prefix")).await?),
+        (&Method::GET, ["ref"]) => Ok(vars::ref_meta(c, q(qs, "ref").unwrap_or("")).await?),
+        (&Method::GET, ["ref", "history"]) => {
+            Ok(vars::ref_history(c, q(qs, "ref").unwrap_or("")).await?)
+        }
+        (&Method::POST, ["ref", "rollback"]) => {
+            let (r, to) = (
+                body["ref"].as_str().unwrap_or("").to_string(),
+                body["revision"].as_u64().unwrap_or(0),
+            );
+            let res = vars::rollback(c, &r, to, actor)
+                .await
+                .map_err(ApiError::from);
+            let shown = if crate::config::valid_ref(&r) {
+                r.as_str()
+            } else {
+                "(rejected input)"
+            };
+            audited(
+                "rollback reference",
+                &format!("{shown} to revision {to}"),
+                res,
+            )
+        }
+        (&Method::POST, ["ref", "target"]) => {
+            let r = body["ref"].as_str().unwrap_or("").to_string();
+            let kind = body["kind"].as_str().unwrap_or("value").to_string();
+            let res = vars::set_target(c, &r, &kind, body["value"].clone(), actor)
+                .await
+                .map_err(ApiError::from);
+            let shown = if crate::config::valid_ref(&r) {
+                r.as_str()
+            } else {
+                "(rejected input: not a reference)"
+            };
+            audited("set reference target", shown, res)
+        }
+        (&Method::POST, ["ref", "secret"]) => {
+            let r = body["ref"].as_str().unwrap_or("").to_string();
+            let res = vars::rotate_secret(c, &r, body["secret"].as_str().unwrap_or(""), actor)
+                .await
+                .map_err(ApiError::from);
+            let shown = if crate::config::valid_ref(&r) {
+                r.as_str()
+            } else {
+                "(rejected input: not a reference)"
+            };
+            audited("rotate secret", shown, res)
+        }
+        (&Method::GET, ["grants"]) => Ok(vars::grants(c).await?),
+        _ => Err(ApiError::new(404, "no such Variables endpoint", "")),
+    }
+}
+
+async fn vars_api(
+    app: &Arc<App>,
+    req: Request<Incoming>,
+    rest: &[String],
+    qs: &[(String, String)],
+    actor: &str,
+) -> Result<Value, ApiError> {
+    let method = req.method().clone();
+    let rest: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
+    let body: Value = if method == Method::GET || method == Method::DELETE {
+        Value::Null
+    } else {
+        body_json(req).await?
+    };
+    let rt = app.runtime.load_full();
+    let store = &app.store;
+    let audit = |action: &str, target: &str, r: &Result<(), &ApiError>| {
+        manage::audit(store, actor, action, target, r)
+    };
+    vars_dispatch(
+        rt.resolver.as_deref(),
+        &method,
+        &rest,
+        qs,
+        body,
+        actor,
+        &audit,
+    )
+    .await
 }

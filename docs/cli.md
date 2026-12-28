@@ -119,6 +119,10 @@ For every certificate, shows:
 
 Skips the backoff and tries to obtain the certificate now.
 
+## Variables (optional Resolver integration)
+
+`edge vars status | list | inspect | set | unset | history | rollback | validate | export | exec | refs | target | rotate | grants`. These never print values or secrets. The full guide is [variables.md](variables.md). Commands go through the running server's API, or call Resolver directly with the same operations when the server isn't running.
+
 ## Management UI
 
 | Command | What it does |
