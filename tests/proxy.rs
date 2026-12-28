@@ -313,3 +313,141 @@ async fn unknown_host_gets_404_and_health_check_path_is_used() {
     let h = edge.cli_ok(&["health"]);
     assert!(h.contains("UP   http://127.0.0.1:"), "{h}");
 }
+
+fn fixed_and_limited_routes(up: u16) -> String {
+    let route = |name: &str, host: &str, path: &str, rest: &str| {
+        format!(
+            "[[route]]\nname = \"{name}\"\ndomains = [\"{host}\"]\npath = \"{path}\"\ntls = \"off\"\n{rest}\n"
+        )
+    };
+    let to = format!("upstreams = [\"http://127.0.0.1:{up}\"]");
+    [
+        route("app", "app.test", "/", &to),
+        route("block", "app.test", "/_admin", "respond = 404"),
+        route(
+            "www",
+            "www.app.test",
+            "/",
+            "redirect = \"https://app.test{uri}\"\nredirect_status = 301",
+        ),
+        route(
+            "small",
+            "small.test",
+            "/",
+            &format!("{to}\nmax_body_bytes = 16"),
+        ),
+        route("zip", "zip.test", "/", &format!("{to}\ncompress = true")),
+    ]
+    .concat()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_paths_cannot_be_disguised() {
+    // This upstream answers 200 to everything, so a 404 can only come from edge.
+    let up = upstream_text().await;
+    let edge = Edge::start("block", "", &fixed_and_limited_routes(up));
+    for p in [
+        "/_admin",
+        "/_admin/x",
+        "/%5fadmin",
+        "/_%61dmin",
+        "//_admin",
+        "/./_admin",
+        "/x/../_admin",
+        "/x/%2e%2e/_admin",
+        "/x%2f..%2f_admin",
+        "/_ADMIN",
+    ] {
+        let r = raw(
+            edge.http_port,
+            &format!("GET {p} HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 404"), "{p}: {r}");
+    }
+    assert_eq!(
+        get(edge.http_port, "app.test", "/_administrator")
+            .await
+            .status,
+        200
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirect_body_limit_and_compression() {
+    let up = upstream("a").await;
+    let edge = Edge::start("fixed", "", &fixed_and_limited_routes(up));
+
+    let r = get(edge.http_port, "www.app.test", "/x/y?q=1").await;
+    assert_eq!(r.status, 301);
+    assert_eq!(r.header("location"), "https://app.test/x/y?q=1");
+
+    let post = |body: String, chunked: bool| {
+        let (head, body) = if chunked {
+            (
+                "Transfer-Encoding: chunked".to_string(),
+                format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len()),
+            )
+        } else {
+            (format!("Content-Length: {}", body.len()), body)
+        };
+        format!(
+            "POST /echo HTTP/1.1\r\nHost: small.test\r\nConnection: close\r\n{head}\r\n\r\n{body}"
+        )
+    };
+    for chunked in [false, true] {
+        let ok = raw(edge.http_port, &post("a".repeat(16), chunked)).await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let big = raw(edge.http_port, &post("a".repeat(17), chunked)).await;
+        assert!(big.starts_with("HTTP/1.1 413"), "chunked={chunked}: {big}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxied_responses_are_compressed_when_asked() {
+    use std::io::Read;
+    let up = upstream_text().await;
+    let edge = Edge::start("zip", "", &fixed_and_limited_routes(up));
+    let gz = [("accept-encoding", "gzip")];
+
+    let r = get_with(edge.http_port, "zip.test", "/", &gz).await;
+    assert_eq!(r.header("content-encoding"), "gzip");
+    assert_eq!(r.header("etag"), "W/\"v1\"");
+    assert!(r.header("vary").contains("Accept-Encoding"));
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&r.body[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "hello edge ".repeat(1000));
+
+    // Not without the client asking, and not on a route without `compress`.
+    let plain = get(edge.http_port, "zip.test", "/").await;
+    assert_eq!(plain.header("content-encoding"), "");
+    let off = get_with(edge.http_port, "app.test", "/", &gz).await;
+    assert_eq!(off.header("content-encoding"), "");
+}
+
+/// An upstream answering every request with compressible text and a strong ETag.
+async fn upstream_text() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while s.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let body = "hello edge ".repeat(1000);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\netag: \"v1\"\r\ncontent-length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if s.write_all((head + &body).as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}

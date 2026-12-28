@@ -154,6 +154,14 @@ fn apply_spec(r: &mut Route, spec: &RouteSpec, creating: bool) -> Result<(), Api
             r.browse = false;
             r.cache_control.clear();
         }
+        // A new target replaces a redirect or fixed response.
+        r.redirect.clear();
+        r.redirect_status = 0;
+        r.respond = 0;
+        if r.is_static() {
+            r.compress = false;
+            r.max_body_bytes = 0;
+        }
     } else if creating {
         return Err(ApiError::bad(
             "a target is required",

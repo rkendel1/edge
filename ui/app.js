@@ -159,7 +159,7 @@ screens.routes = async (params) => {
   const draw = async () => {
     const routes = await api("GET", "/api/routes");
     const rows = routes.map((r) => h("tr", {},
-      h("td", {}, h("strong", {}, r.name), h("div", { class: "small muted" }, r.kind === "static" ? "static files" : "reverse proxy")),
+      h("td", {}, h("strong", {}, r.name), h("div", { class: "small muted" }, ({ static: "static files", redirect: "redirect", respond: "fixed response" })[r.kind] || "reverse proxy")),
       h("td", { "data-label": "Address" }, r.urls.map((u) => h("div", { class: "mono" }, u.startsWith("http") && !u.includes("<") ? h("a", { href: u, target: "_blank", rel: "noopener" }, u) : u))),
       h("td", { "data-label": "Destination" }, r.targets.map((t) => h("div", { class: "mono" }, t))),
       h("td", { "data-label": "HTTPS" }, r.tls === "off" ? pill("off") : pill(r.https === "ok" ? "valid" : r.https), h("div", { class: "small muted" }, r.tls === "off" ? "HTTP only" : "HTTPS (" + r.tls + ")")),
@@ -193,9 +193,11 @@ async function testRoute(name, btn) {
 
 function editRoute(r, after) {
   const isNew = !r;
+  // Redirects and fixed responses are defined in the config file; their target is not edited here.
+  const fixed = !!r && (r.kind === "redirect" || r.kind === "respond");
   const f = {
     name: h("input", { name: "name", value: r ? r.name : "", required: true, pattern: "[a-z0-9_\\-]{1,63}", disabled: !isNew, autocomplete: "off" }),
-    targets: h("input", { name: "targets", value: r ? r.targets.join(", ") : "", required: true, placeholder: "3000  or  10.0.0.5:8080, 10.0.0.6:8080  or  /srv/site", autocomplete: "off" }),
+    targets: h("input", { name: "targets", value: r ? r.targets.join(", ") : "", required: true, disabled: fixed, placeholder: "3000  or  10.0.0.5:8080, 10.0.0.6:8080  or  /srv/site", autocomplete: "off" }),
     domains: h("input", { name: "domains", value: r ? r.domains.join(", ") : "", placeholder: "example.com, www.example.com", autocomplete: "off" }),
     path: h("input", { name: "path", value: r ? r.path : "/" }),
     health: h("input", { name: "health_path", value: r ? r.health_path : "", placeholder: "/healthz (optional)" }),
@@ -210,7 +212,8 @@ function editRoute(r, after) {
       ev.preventDefault();
       const domains = list(f.domains.value);
       const spec = { targets: list(f.targets.value), domains, path: f.path.value || "/", strip_path: f.strip.checked,
-        health_path: f.health.value, tls: f.https.checked && domains.length ? "auto" : "off" };
+        health_path: f.health.value, tls: f.https.checked && domains.length ? (r && r.tls === "manual" ? "manual" : "auto") : "off" };
+      if (fixed) delete spec.targets;
       if (spec.targets.length === 1 && spec.targets[0].startsWith("/")) { spec.spa = f.spa.checked; delete spec.health_path; }
       try {
         if (isNew) { spec.name = f.name.value; await api("POST", "/api/routes", spec); toast(`Route ${spec.name} added`); }

@@ -46,6 +46,8 @@ impl HostMatch {
 pub enum Handler {
     Proxy(Pool),
     Static(StaticSite),
+    Redirect(String, StatusCode),
+    Respond(StatusCode),
 }
 
 pub struct CompiledRoute {
@@ -64,6 +66,16 @@ fn path_matches(prefix: &str, path: &str) -> bool {
         || path
             .strip_prefix(prefix)
             .is_some_and(|r| r.starts_with('/'))
+}
+
+/// Blocking routes (`respond`) match regardless of letter case, so that a denied path
+/// cannot be reached through an application that treats `/Admin` like `/admin`.
+fn route_matches(r: &Route, path: &str) -> bool {
+    if r.respond != 0 {
+        path_matches(&r.path.to_ascii_lowercase(), &path.to_ascii_lowercase())
+    } else {
+        path_matches(&r.path, path)
+    }
 }
 
 fn header_pairs(m: &std::collections::BTreeMap<String, String>) -> Vec<(HeaderName, HeaderValue)> {
@@ -106,7 +118,13 @@ impl Runtime {
                         })
                         .collect()
                 };
-                let handler = if r.is_static() {
+                let status = |code, or| StatusCode::from_u16(code).unwrap_or(or);
+                let handler = if !r.redirect.is_empty() {
+                    let code = status(r.redirect_status, StatusCode::PERMANENT_REDIRECT);
+                    Handler::Redirect(r.redirect.clone(), code)
+                } else if r.respond != 0 {
+                    Handler::Respond(status(r.respond, StatusCode::NOT_FOUND))
+                } else if r.is_static() {
                     let mut site = StaticSite::new(&r.root, r.spa, r.browse, &r.cache_control);
                     site.forbidden = forbidden.clone();
                     Handler::Static(site)
@@ -144,7 +162,7 @@ impl Runtime {
     pub fn find(&self, host: &str, path: &str) -> Option<&CompiledRoute> {
         self.routes
             .iter()
-            .filter(|r| path_matches(&r.route.path, path))
+            .filter(|r| route_matches(&r.route, path))
             .filter_map(|r| {
                 r.hosts
                     .iter()
@@ -381,9 +399,25 @@ fn request_host(req: &Request<Incoming>) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Replace the request path, keeping the query.
+fn set_path(req: &mut Request<Incoming>, path: &str) -> bool {
+    let pq = match req.uri().query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_string(),
+    };
+    let mut parts = req.uri().clone().into_parts();
+    let Ok(pq) = pq.parse() else { return false };
+    parts.path_and_query = Some(pq);
+    let Ok(uri) = http::Uri::from_parts(parts) else {
+        return false;
+    };
+    *req.uri_mut() = uri;
+    true
+}
+
 async fn handle(
     app: Arc<App>,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     peer: SocketAddr,
     is_tls: bool,
 ) -> Response<Body> {
@@ -426,7 +460,13 @@ async fn handle(
             .body(empty())
             .expect("valid response");
     }
-    let Some(route) = rt.find(&host, &path) else {
+    // Route on the normalized path, and pass that same path on.
+    let raw_path = path;
+    let path = crate::urlpath::clean(&raw_path);
+    if path != raw_path && !set_path(&mut req, &path) {
+        return text_response(StatusCode::BAD_REQUEST, "bad request path");
+    }
+    let Some(route) = rt.find(&host, &crate::urlpath::match_key(&path)) else {
         return text_response(StatusCode::NOT_FOUND, "no route for this host and path");
     };
     let r = &route.route;
@@ -451,6 +491,17 @@ async fn handle(
         text_response(StatusCode::NOT_FOUND, "no route for this host and path")
     } else {
         let mut resp = match &route.handler {
+            Handler::Respond(status) => {
+                text_response(*status, status.canonical_reason().unwrap_or(""))
+            }
+            Handler::Redirect(to, status) => {
+                let pq = req.uri().path_and_query().map_or("/", |p| p.as_str());
+                Response::builder()
+                    .status(*status)
+                    .header(header::LOCATION, to.replace("{uri}", pq))
+                    .body(empty())
+                    .unwrap_or_else(|_| text_response(StatusCode::BAD_REQUEST, "bad request path"))
+            }
             Handler::Proxy(pool) => {
                 let s = &rt.config.server;
                 let ctx = ProxyCtx {
@@ -461,19 +512,19 @@ async fn handle(
                     strip_prefix: r.strip_path.then_some(r.path.as_str()),
                     request_headers: &route.request_headers,
                     upstream_timeout: Duration::from_secs(s.upstream_timeout_secs),
+                    max_body_bytes: r.max_body_bytes,
                 };
-                proxy::forward(ctx, req).await
+                if r.compress {
+                    let (method, headers) = (req.method().clone(), req.headers().clone());
+                    let resp = proxy::forward(ctx, req).await;
+                    crate::compress::response(&method, &headers, resp)
+                } else {
+                    proxy::forward(ctx, req).await
+                }
             }
             Handler::Static(site) => {
                 let rel = if r.strip_path && r.path != "/" {
-                    let p = path
-                        .strip_prefix(r.path.trim_end_matches('/'))
-                        .unwrap_or(&path);
-                    if p.is_empty() {
-                        "/".to_string()
-                    } else {
-                        p.to_string()
-                    }
+                    crate::urlpath::strip_prefix(&path, &r.path)
                 } else {
                     path.clone()
                 };

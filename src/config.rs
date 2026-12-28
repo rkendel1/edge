@@ -130,6 +130,15 @@ pub struct ServerConfig {
     pub log_level: String,
     /// Maximum simultaneous client connections (0 = unlimited). Restart to change.
     pub max_connections: u32,
+    /// DNS provider for DNS-01 challenges (wildcard certificates): "cloudflare".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dns_provider: String,
+    /// File holding the DNS provider API token. Never the token itself.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dns_api_token_file: String,
+    /// Wait after creating a DNS-01 record before asking the CA to check it (default 30).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_propagation_secs: Option<u64>,
     /// Management UI listener; must be a loopback address. Empty disables the UI.
     pub ui_listen: String,
     /// Optional host name serving the management UI over HTTPS (remote access; needs a UI password).
@@ -156,6 +165,9 @@ impl Default for ServerConfig {
             shutdown_timeout_secs: 30,
             health_interval_secs: 10,
             release_url: String::new(),
+            dns_provider: String::new(),
+            dns_api_token_file: String::new(),
+            dns_propagation_secs: None,
             log_level: "info".into(),
             max_connections: 10_000,
             ui_listen: DEFAULT_UI_LISTEN.into(),
@@ -223,6 +235,21 @@ pub struct Route {
     pub cert_file: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key_file: String,
+    /// Answer with a redirect. `{uri}` is replaced by the request path and query.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redirect: String,
+    /// Redirect status: 301, 302, 303, 307 or 308 (default).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub redirect_status: u16,
+    /// Answer with this status and no upstream, e.g. 404 to block a path.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub respond: u16,
+    /// Largest request body passed upstream, in bytes (0 = unlimited).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub max_body_bytes: u64,
+    /// gzip compressible upstream responses.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub compress: bool,
     /// A disabled route stays in the file but is not served.
     #[serde(default, skip_serializing_if = "is_default")]
     pub disabled: bool,
@@ -246,7 +273,11 @@ impl Route {
         !self.root.is_empty()
     }
     pub fn target_display(&self) -> String {
-        if self.is_static() {
+        if !self.redirect.is_empty() {
+            format!("redirect:{}", self.redirect)
+        } else if self.respond != 0 {
+            format!("respond:{}", self.respond)
+        } else if self.is_static() {
             format!("files:{}", self.root)
         } else {
             self.upstreams.join(", ")
@@ -317,12 +348,24 @@ impl Config {
         }
         if !matches!(
             s.acme_challenge.as_str(),
-            "auto" | "http-01" | "tls-alpn-01"
+            "auto" | "http-01" | "tls-alpn-01" | "dns-01"
         ) {
             errs.push(format!(
-                "server: acme_challenge must be auto, http-01 or tls-alpn-01 (got {:?})",
+                "server: acme_challenge must be auto, http-01, tls-alpn-01 or dns-01 (got {:?})",
                 s.acme_challenge
             ));
+        }
+        if !matches!(s.dns_provider.as_str(), "" | "cloudflare") {
+            errs.push(format!(
+                "server: dns_provider must be \"cloudflare\" (got {:?})",
+                s.dns_provider
+            ));
+        }
+        if !s.dns_provider.is_empty() && s.dns_api_token_file.is_empty() {
+            errs.push("server: dns_provider needs dns_api_token_file".into());
+        }
+        if s.acme_challenge == "dns-01" && s.dns_provider.is_empty() {
+            errs.push("server: acme_challenge = \"dns-01\" needs dns_provider".into());
         }
         if !(s.acme_directory.starts_with("https://") || s.acme_directory.starts_with("http://")) {
             errs.push("server: acme_directory must be a URL".into());
@@ -391,12 +434,43 @@ impl Config {
                     "{ctx}: path must start with '/' and contain no '..', '?', '#' or spaces"
                 ));
             }
-            match (r.upstreams.is_empty(), r.root.is_empty()) {
-                (true, true) => errs.push(format!("{ctx}: needs upstreams or root")),
-                (false, false) => {
-                    errs.push(format!("{ctx}: set either upstreams or root, not both"))
-                }
-                _ => {}
+            let targets = [
+                !r.upstreams.is_empty(),
+                !r.root.is_empty(),
+                !r.redirect.is_empty(),
+                r.respond != 0,
+            ];
+            match targets.iter().filter(|t| **t).count() {
+                0 => errs.push(format!("{ctx}: needs upstreams, root, redirect or respond")),
+                1 => {}
+                _ => errs.push(format!(
+                    "{ctx}: set only one of upstreams, root, redirect and respond"
+                )),
+            }
+            if !r.redirect.is_empty()
+                && (!["http://", "https://", "/"]
+                    .iter()
+                    .any(|p| r.redirect.starts_with(p))
+                    || http::HeaderValue::from_str(&r.redirect).is_err())
+            {
+                errs.push(format!(
+                    "{ctx}: redirect must be an http(s) URL or a path starting with '/'"
+                ));
+            }
+            if !matches!(r.redirect_status, 0 | 301 | 302 | 303 | 307 | 308)
+                || (r.redirect_status != 0 && r.redirect.is_empty())
+            {
+                errs.push(format!(
+                    "{ctx}: redirect_status is 301, 302, 303, 307 or 308, with redirect"
+                ));
+            }
+            if r.respond != 0 && !(200..=599).contains(&r.respond) {
+                errs.push(format!("{ctx}: respond must be a status from 200 to 599"));
+            }
+            if r.upstreams.is_empty() && (r.compress || r.max_body_bytes != 0) {
+                errs.push(format!(
+                    "{ctx}: compress and max_body_bytes apply only to proxy (upstreams) routes"
+                ));
             }
             for u in &r.upstreams {
                 if let Err(e) = Upstream::parse(u) {
@@ -422,9 +496,14 @@ impl Config {
                         errs.push(format!("{ctx}: automatic HTTPS needs at least one domain (add a domain or set tls = \"off\")"));
                     }
                     for d in &r.domains {
-                        if !is_public_name(d) {
+                        // A CA issues wildcards only through DNS-01.
+                        let name = match d.strip_prefix("*.") {
+                            Some(base) if !s.dns_provider.is_empty() => base,
+                            _ => d,
+                        };
+                        if !is_public_name(name) {
                             errs.push(format!(
-                                "{ctx}: cannot obtain a public certificate for {d:?} (wildcards, IPs and local names need tls = \"manual\" or \"off\")"
+                                "{ctx}: cannot obtain a public certificate for {d:?} (wildcards need [server] dns_provider; IPs and local names need tls = \"manual\" or \"off\")"
                             ));
                         }
                     }
@@ -599,6 +678,9 @@ impl Config {
     /// its key directory in a second step is still refused.
     pub fn secret_paths(&self) -> Vec<PathBuf> {
         let mut v = vec![canon(&self.state_dir())];
+        if !self.server.dns_api_token_file.is_empty() {
+            v.push(canon(Path::new(&self.server.dns_api_token_file)));
+        }
         if let Some(r) = &self.resolver {
             v.push(canon(Path::new(&r.api_key_file)));
             if !r.ca_file.is_empty() {
@@ -1088,7 +1170,10 @@ mod tests {
         let errs = c.validate().unwrap_err().join("\n");
         assert!(errs.contains("duplicate route name"), "{errs}");
         assert!(errs.contains("already serves example.com /"), "{errs}");
-        assert!(errs.contains("needs upstreams or root"), "{errs}");
+        assert!(
+            errs.contains("needs upstreams, root, redirect or respond"),
+            "{errs}"
+        );
         assert!(
             errs.contains("cannot obtain a public certificate for \"localhost\""),
             "{errs}"

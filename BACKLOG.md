@@ -283,3 +283,13 @@ Plugin ecosystem, cloud control plane, hosted SaaS, Kubernetes orchestration, a 
 3. **B-1019:** signed releases.
 4. **B-1010, B-1013:** tamper-evident audit; per-application variable allowlist.
 5. **B-604:** soak test, WebSocket throughput, benchmark on real arm64 hardware.
+
+## M11: Caddy parity for the first production migration (0.2.0-rc.4)
+
+| ID | P | Item | Status | Evidence |
+|---|---|---|---|---|
+| B-1101 | P0 | Route matching on the normalized path (percent-encoding, `//`, dot segments could bypass a path block) | done | `urlpath::tests`, `proxy::blocked_paths_cannot_be_disguised` |
+| B-1102 | P0 | `redirect` and `respond` routes | done | `proxy::redirect_body_limit_and_compression`, blocked-path test |
+| B-1103 | P0 | `max_body_bytes` (declared and chunked bodies) | done | same test |
+| B-1104 | P0 | `compress` for proxied responses | done-weak | `proxy::proxied_responses_are_compressed_when_asked`; streaming flush has no dedicated test; gzip only (Caddy also offers zstd) |
+| B-1105 | P0 | DNS-01 through Cloudflare, wildcard `tls = "auto"` | done-weak | `acme::dns01_issues_a_wildcard_and_removes_the_record` (Pebble and a fake Cloudflare API). Not run against real Cloudflare. Propagation is a fixed wait. |

@@ -126,7 +126,7 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
-fn compressible(mime: &str) -> bool {
+pub(crate) fn compressible(mime: &str) -> bool {
     mime.starts_with("text/")
         || [
             "application/json",
@@ -138,7 +138,7 @@ fn compressible(mime: &str) -> bool {
         .contains(&mime)
 }
 
-fn accepts(headers: &HeaderMap, coding: &str) -> bool {
+pub(crate) fn accepts(headers: &HeaderMap, coding: &str) -> bool {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()

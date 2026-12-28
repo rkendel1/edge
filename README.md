@@ -51,8 +51,8 @@ Try the Let's Encrypt staging CA first with `sudo edge install --staging`, to av
 
 | Area | Capabilities |
 |---|---|
-| HTTPS | ACME (Let's Encrypt or any RFC 8555 CA) with HTTP-01 and TLS-ALPN-01; automatic issuance and renewal; HTTP→HTTPS redirects; persisted backoff and rate-limit awareness; manually supplied certificates; SNI; HTTP/2; post-quantum key exchange (X25519MLKEM768) |
-| Reverse proxy | Streaming in both directions (no body buffering), WebSockets, host and path routing, path stripping, multiple upstreams (round-robin), active and passive health checks, retries for bodiless requests, timeouts (502/504), header rules, HTTPS upstreams |
+| HTTPS | ACME (Let's Encrypt or any RFC 8555 CA) with HTTP-01, TLS-ALPN-01 and DNS-01 (Cloudflare, for wildcards); automatic issuance and renewal; HTTP→HTTPS redirects; persisted backoff and rate-limit awareness; manually supplied certificates; SNI; HTTP/2; post-quantum key exchange (X25519MLKEM768) |
+| Reverse proxy | Streaming in both directions (no body buffering), WebSockets, host and path routing, path stripping, redirects, path blocking, request size limits, gzip, multiple upstreams (round-robin), active and passive health checks, retries for bodiless requests, timeouts (502/504), header rules, HTTPS upstreams |
 | Static files | Index files, SPA fallback, optional directory listings, ETag/Last-Modified/304, Range requests, gzip (on the fly, cached) and precompressed `.br`/`.gz`, traversal and symlink-escape protection |
 | Operations | Zero-downtime config reload, graceful shutdown, versioned config with rollback, audit trail, health/status/logs, verified binary upgrade with automatic rollback, systemd hardening |
 | Management | CLI and embedded web UI over the **same** management API; the UI listens on localhost only, needs authentication, and allows remote access only through an explicit HTTPS domain plus a password |
@@ -108,7 +108,7 @@ edge doesn't try to reproduce all of Caddy. It deliberately has:
 - no plugin system
 - no cloud control plane
 - no Kubernetes integration
-- no DNS-01 challenge yet, so no wildcard ACME certificates (manual wildcard certificates work)
+- DNS-01 (wildcard certificates) through Cloudflare only
 - no HTTP/3 yet
 
 The reasons are recorded in [BACKLOG.md](BACKLOG.md#deferred-with-reasons).
