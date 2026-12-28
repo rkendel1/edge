@@ -211,8 +211,13 @@ fn root_backup_and_restore_are_privilege_separated() {
         return;
     }
     let (base, cfg, state) = service_owned_install("root-privsep");
+    // As installed (/usr/local/bin, mode 755): the unprivileged helper re-executes this binary,
+    // which may sit under a home directory the service user can't enter (e.g. CI runners).
+    let bin = base.join("edge");
+    std::fs::copy(BIN, &bin).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let run = |args: &[&str]| {
-        Command::new(BIN)
+        Command::new(&bin)
             .arg("--config")
             .arg(&cfg)
             .args(args)

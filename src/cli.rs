@@ -1430,7 +1430,7 @@ fn as_service_user(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot start the unprivileged helper: {e}"))?;
+        .map_err(|e| format!("cannot start the unprivileged helper ({} as uid {}): {e}; the edge binary must be executable by the service user (e.g. /usr/local/bin/edge, mode 755)", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(), id.0))?;
     if let Some(input) = stdin {
         child
             .stdin
