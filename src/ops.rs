@@ -160,16 +160,75 @@ fn ensure_service_user() -> Result<(u32, u32), String> {
     user_ids(SERVICE_USER).ok_or_else(|| "user edge was not created".into())
 }
 
-/// Recursively give `path` to the service user (config and state must be writable by it).
-fn chown_tree(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
-    std::os::unix::fs::lchown(path, Some(uid), Some(gid))
-        .map_err(|e| format!("chown {}: {e}", path.display()))?;
-    if path.is_dir() && !path.is_symlink() {
-        for e in std::fs::read_dir(path)
+/// Give a fixed directory, its entries and the named one-level subdirectories to the
+/// service user, without ever following a symlink: everything is done relative to directory
+/// file descriptors opened with O_NOFOLLOW, and entries are changed with AT_SYMLINK_NOFOLLOW.
+fn chown_fixed_tree(path: &Path, uid: u32, gid: u32, subdirs: &[&str]) -> Result<(), String> {
+    use std::ffi::CString;
+    let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: open/fchown/fchownat/openat/close on valid C strings and descriptors we own.
+    unsafe {
+        let fd = libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(format!(
+                "{}: {} (must be a real directory, not a symlink)",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let r = chown_dir_fd(fd, uid, gid, subdirs, path);
+        libc::close(fd);
+        r
+    }
+}
+
+unsafe fn chown_dir_fd(
+    fd: libc::c_int,
+    uid: u32,
+    gid: u32,
+    subdirs: &[&str],
+    shown: &Path,
+) -> Result<(), String> {
+    use std::ffi::CString;
+    // SAFETY: fd is an open directory descriptor owned by the caller.
+    unsafe {
+        if libc::fchown(fd, uid, gid) != 0 {
+            return Err(format!(
+                "chown {}: {}",
+                shown.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let names: Vec<String> = std::fs::read_dir(format!("/proc/self/fd/{fd}"))
             .map_err(|e| e.to_string())?
             .flatten()
-        {
-            chown_tree(&e.path(), uid, gid)?;
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        for name in names {
+            let cname = CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+            if subdirs.contains(&name.as_str()) {
+                let sub = libc::openat(
+                    fd,
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                );
+                if sub >= 0 {
+                    let r = chown_dir_fd(sub, uid, gid, &[], &shown.join(&name));
+                    libc::close(sub);
+                    r?;
+                    continue;
+                }
+            }
+            if libc::fchownat(fd, cname.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) != 0 {
+                return Err(format!(
+                    "chown {}: {}",
+                    shown.join(&name).display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
         }
     }
     Ok(())
@@ -256,9 +315,18 @@ pub fn install(args: &Args, store: &ConfigStore) -> Result<(), String> {
         // (UI changes are saved by the server) and state (certificates, account).
         let (uid, gid) = ensure_service_user()?;
         let state = conf_store.load()?.state_dir();
+        // Only the fixed locations the service unit uses are ever given to the service user:
+        // never a path taken from the (edge-writable) config.
+        if conf != Path::new("/etc/edge/edge.toml") || state != Path::new("/var/lib/edge") {
+            return Err(format!(
+                "a system install uses /etc/edge/edge.toml and state_dir /var/lib/edge (found {} and {}); fix the config or use --root for a non-system install",
+                conf.display(),
+                state.display()
+            ));
+        }
         util::ensure_dir(&state, 0o700).map_err(|e| e.to_string())?;
-        chown_tree(conf.parent().unwrap(), uid, gid)?;
-        chown_tree(&state, uid, gid)?;
+        chown_fixed_tree(Path::new("/etc/edge"), uid, gid, &["history"])?;
+        chown_fixed_tree(Path::new("/var/lib/edge"), uid, gid, &["certs", "acme"])?;
     }
 
     if !has_systemd(&root) {

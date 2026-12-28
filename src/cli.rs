@@ -732,6 +732,7 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
     let args = Args::parse(raw)?;
     let store = ConfigStore::new(config_path(&args));
     let cmd = args.pos.first().map(|s| s.as_str()).unwrap_or("help");
+    drop_root_if_managing(cmd, &args, &store)?;
     if args.has("help") && cmd != "help" {
         print!("{USAGE}");
         return Ok(());
@@ -1243,5 +1244,35 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
             Ok(())
         }
         _ => Err("usage: edge vars status|list|inspect|set|unset|history|rollback|validate|export|exec|refs|target|rotate|grants (see `edge help`)".into()),
+    }
+}
+
+/// Root must not act on files the service user controls (it could plant symlinks there).
+/// Commands that only manage Edge's config and state therefore run as the owner of the
+/// config directory (the `edge` user on an installed system). Commands that need root
+/// (install, upgrade, rollback) or whose identity the operator chooses (vars exec, run)
+/// keep their identity.
+fn drop_root_if_managing(cmd: &str, args: &Args, store: &ConfigStore) -> Result<(), String> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let keeps_identity = matches!(
+        cmd,
+        "install" | "upgrade" | "rollback" | "run" | "help" | "version"
+    ) || (cmd == "vars"
+        && args.pos.get(1).map(|s| s.as_str()) == Some("exec"));
+    if keeps_identity {
+        return Ok(());
+    }
+    let dir = store
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    match util::owner_of(dir) {
+        Some((uid, gid)) if uid != 0 => util::drop_privileges(uid, gid)
+            .map_err(|e| format!("cannot switch to the service user (uid {uid}): {e}")),
+        _ => Ok(()),
     }
 }

@@ -98,7 +98,28 @@ pub fn backup(store: &ConfigStore, target: &Path) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     let mut entries = Vec::new();
     for (i, (role, src)) in files.iter().enumerate() {
-        let data = std::fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        // Regular files only, opened without following symlinks: a link planted in the state
+        // directory must not pull another file (e.g. /etc/shadow) into a root-made backup.
+        let meta = std::fs::symlink_metadata(src)
+            .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "{} is not a regular file (symlink?); refusing to back it up",
+                src.display()
+            ));
+        }
+        let data = {
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(src)
+                .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+            let mut v = Vec::new();
+            f.read_to_end(&mut v).map_err(|e| e.to_string())?;
+            v
+        };
         let mode = std::fs::metadata(src)
             .map(|m| m.permissions().mode() & 0o777)
             .unwrap_or(0o600);
@@ -217,6 +238,19 @@ pub fn restore(dir: &Path, store: &ConfigStore, force: bool) -> Result<Value, St
             store.path.display()
         ));
     }
+    // Only these destinations are acceptable, whatever the manifest says: the config path, its
+    // history directory, the backed-up config's state directory, and the manual cert/key files
+    // that config names. A modified manifest cannot direct the restore to write elsewhere.
+    let allowed = allowed_destinations(dir, &m, &store.path)?;
+    for f in m["files"].as_array().unwrap() {
+        let dest = PathBuf::from(f["restore_to"].as_str().unwrap_or(""));
+        if !allowed(&dest) {
+            return Err(format!(
+                "refusing to restore to {}: not a location this backup may write; nothing was restored",
+                dest.display()
+            ));
+        }
+    }
     let mut restored = 0;
     for f in m["files"].as_array().unwrap() {
         let data =
@@ -228,11 +262,11 @@ pub fn restore(dir: &Path, store: &ConfigStore, force: bool) -> Result<Value, St
         let mode = u32::from_str_radix(f["mode"].as_str().unwrap_or("600"), 8).unwrap_or(0o600);
         // Secrets-bearing roles never restore wider than 0600.
         let mode = match f["role"].as_str().unwrap_or("") {
-            "certificates" | "acme-account" | "audit" | "ui-password-hash" => 0o600,
-            "manual-certificate" if f["restore_to"].as_str().unwrap_or("").ends_with(".key") => {
-                mode & 0o600
+            "config" | "config-history" => mode & 0o644,
+            "manual-certificate" if !f["restore_to"].as_str().unwrap_or("").ends_with(".key") => {
+                mode & 0o644
             }
-            _ => mode,
+            _ => 0o600,
         };
         if let Some(parent) = dest.parent() {
             let private = parent.ends_with("certs") || parent.ends_with("acme");
@@ -254,4 +288,52 @@ pub fn restore(dir: &Path, store: &ConfigStore, force: bool) -> Result<Value, St
         );
     }
     Ok(json!({"restored_files": restored, "excluded": m["excluded"]}))
+}
+
+/// The destination policy for a restore, derived from the backed-up config itself.
+fn allowed_destinations(
+    dir: &Path,
+    m: &Value,
+    config_path: &Path,
+) -> Result<impl Fn(&Path) -> bool, String> {
+    let cfg_entry = m["files"]
+        .as_array()
+        .and_then(|a| a.iter().find(|f| f["role"] == "config"))
+        .ok_or("backup has no config file")?;
+    let text = std::fs::read_to_string(dir.join(cfg_entry["file"].as_str().unwrap_or("")))
+        .map_err(|e| e.to_string())?;
+    let cfg = crate::config::Config::parse(&text)?;
+    let state = cfg.state_dir();
+    let history = config_path
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .join("history");
+    let manual: Vec<PathBuf> = cfg
+        .routes
+        .iter()
+        .filter(|r| r.tls == TlsMode::Manual)
+        .flat_map(|r| [PathBuf::from(&r.cert_file), PathBuf::from(&r.key_file)])
+        .collect();
+    let config_path = config_path.to_path_buf();
+    Ok(move |p: &Path| {
+        let clean = p.is_absolute()
+            && !p
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        clean
+            && (p == config_path
+                || (p.parent() == Some(history.as_path()) && name.starts_with("edge.toml."))
+                || (p.parent() == Some(state.join("certs").as_path())
+                    && (name.ends_with(".pem")
+                        || name.ends_with(".pem.prev")
+                        || name.ends_with(".json")))
+                || p == state.join("acme").join("account.json")
+                || p == state.join("audit.jsonl")
+                || p == state.join("ui-password.json")
+                || manual.iter().any(|m| m == p))
+    })
 }
