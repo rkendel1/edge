@@ -385,3 +385,191 @@ async fn failed_issuance_backs_off_and_backoff_survives_restart() {
         edge.logs()
     );
 }
+
+/// HTTPS request with custom method/headers/body; returns (status, headers, body).
+async fn tls_request(
+    port: u16,
+    sni: &str,
+    root: &Path,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, http::HeaderMap, String) {
+    use http_body_util::BodyExt;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let tls = tokio_rustls::TlsConnector::from(client_config(&[root], &[b"http/1.1"]))
+        .connect(
+            rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    let (mut s, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let mut b = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", sni);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let resp = s
+        .send_request(
+            b.body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (p, b) = resp.into_parts();
+    (
+        p.status.as_u16(),
+        p.headers,
+        String::from_utf8_lossy(&b.collect().await.unwrap().to_bytes()).to_string(),
+    )
+}
+
+/// Remote management needs explicit configuration (ui_domain) + HTTPS + a password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_ui_requires_https_domain_and_password() {
+    let mut edge = Edge::configure(temp_dir("acme-remote-ui"), "", "");
+    let Some(pebble) = start_pebble("remote-ui", edge.http_port, edge.https_port) else {
+        skip_or_fail("remote_ui_requires_https_domain_and_password");
+        return;
+    };
+    let domain = "admin.example.org";
+    edge.write_config(
+        &pebble.server_config("http-01", &format!("ui_domain = \"{domain}\"")),
+        "",
+    );
+    edge = edge.spawn();
+    wait_for_cert(&edge, &pebble, domain);
+    let root = pebble.issuing_root();
+
+    // Plain HTTP to the UI domain only redirects to HTTPS.
+    let r = get(edge.http_port, domain, "/api/routes").await;
+    assert_eq!(r.status, 308);
+    assert!(
+        r.header("location")
+            .starts_with(&format!("https://{domain}:"))
+    );
+
+    // Over HTTPS: reachable, but no password yet, so no remote login of any kind.
+    let (st, _, body) = tls_request(
+        edge.https_port,
+        domain,
+        &root,
+        "GET",
+        "/api/session",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        body.contains("\"remote\":true") && body.contains("\"authenticated\":false"),
+        "{body}"
+    );
+    let link = edge.cli_ok(&["ui"]);
+    assert!(
+        !link.contains("Remote UI"),
+        "no remote URL is offered without a password: {link}"
+    );
+    let token = link
+        .split("token=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let (st, h, _) = tls_request(
+        edge.https_port,
+        domain,
+        &root,
+        "GET",
+        &format!("/login?token={token}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(st, 303);
+    assert_eq!(h["location"], "/#/login?error=remote-needs-password");
+    assert!(h.get("set-cookie").is_none());
+    let (st, _, body) = tls_request(
+        edge.https_port,
+        domain,
+        &root,
+        "POST",
+        "/api/login",
+        &[],
+        r#"{"password":"anything at all"}"#,
+    )
+    .await;
+    assert_eq!(st, 403, "{body}");
+
+    // With a password: login works and the cookie is Secure.
+    let mut child = std::process::Command::new(BIN)
+        .args(["--config", edge.config.to_str().unwrap(), "ui", "password"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"remote admin password\n")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let (st, h, body) = tls_request(
+        edge.https_port,
+        domain,
+        &root,
+        "POST",
+        "/api/login",
+        &[],
+        r#"{"password":"remote admin password"}"#,
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let cookie = h["set-cookie"].to_str().unwrap().to_string();
+    assert!(
+        cookie.contains("Secure")
+            && cookie.contains("HttpOnly")
+            && cookie.contains("SameSite=Strict"),
+        "{cookie}"
+    );
+    let sid = cookie.split(';').next().unwrap();
+    let (st, _, body) = tls_request(
+        edge.https_port,
+        domain,
+        &root,
+        "GET",
+        "/api/certs",
+        &[("cookie", sid)],
+        "",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(
+        body.contains(domain) && body.contains("\"issuer\":\"Pebble Intermediate CA"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("PRIVATE KEY"),
+        "private keys are never exposed"
+    );
+    // A remote session is not valid on the local listener (and vice versa).
+    let r = request(
+        edge.ui_port,
+        http::Request::get("/api/routes")
+            .header("host", format!("127.0.0.1:{}", edge.ui_port))
+            .header("cookie", sid)
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, 401);
+}

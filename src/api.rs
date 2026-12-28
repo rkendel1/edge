@@ -243,7 +243,8 @@ fn route_view(app: &App, r: &Route, cfg: &Config, certs: &[Value]) -> Value {
             .map(|u| {
                 json!({
                     "url": u.upstream.url(),
-                    "healthy": u.healthy.load(Ordering::Relaxed),
+                    // null until the first health check has actually run
+                    "healthy": if u.last_check.load(Ordering::Relaxed) == 0 { Value::Null } else { Value::Bool(u.healthy.load(Ordering::Relaxed)) },
                     "consecutive_failures": u.consecutive_failures.load(Ordering::Relaxed),
                     "last_check": u.last_check.load(Ordering::Relaxed),
                     "last_error": u.last_error.lock().unwrap().clone(),
@@ -264,7 +265,10 @@ fn route_view(app: &App, r: &Route, cfg: &Config, certs: &[Value]) -> Value {
         }
     } else {
         let up = upstreams.iter().filter(|u| u["healthy"] == true).count();
-        if up == upstreams.len() {
+        let unchecked = upstreams.iter().filter(|u| u["healthy"].is_null()).count();
+        if unchecked > 0 && up + unchecked == upstreams.len() {
+            "pending" // not checked yet: do not claim health we have not observed
+        } else if up == upstreams.len() {
             "healthy"
         } else if up == 0 {
             "down"

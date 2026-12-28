@@ -25,6 +25,23 @@ jobs:
         run: cargo test --locked
         env:
           EDGE_REQUIRE_PEBBLE: "1"
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --locked
+      - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
+      - name: Browser smoke test of the management UI
+        run: node scripts/ui-smoke.mjs target/debug/edge ui-screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-screenshots
+          path: ui-screenshots/
   cross:
     runs-on: ubuntu-latest
     steps:

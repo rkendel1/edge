@@ -171,6 +171,7 @@ pub struct App {
     pub started_at: u64,
     pub reload_lock: tokio::sync::Mutex<()>,
     pub cert_wake: tokio::sync::Notify,
+    pub health_wake: tokio::sync::Notify,
     pub cert_status: Mutex<HashMap<String, crate::acme::DomainStatus>>,
     pub requests: AtomicU64,
     pub listen: (SocketAddr, SocketAddr),
@@ -311,6 +312,7 @@ impl App {
         let n = rt.routes.len();
         self.runtime.store(Arc::new(rt));
         self.cert_wake.notify_one();
+        self.health_wake.notify_one();
         let mut msg = format!("configuration reloaded (generation {generation}, {n} routes)");
         for n in notes {
             msg.push_str("; note: ");
@@ -573,6 +575,7 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
         started_at: crate::util::unix_now(),
         reload_lock: tokio::sync::Mutex::new(()),
         cert_wake: tokio::sync::Notify::new(),
+        health_wake: tokio::sync::Notify::new(),
         cert_status: Mutex::new(HashMap::new()),
         requests: AtomicU64::new(0),
         listen: (http_addr, https_addr),
@@ -717,7 +720,11 @@ async fn health_loop(app: Arc<App>) {
             let _ = c.await;
         }
         drop(rt);
-        tokio::time::sleep(interval).await;
+        // Sleep until the next interval, or until a reload adds upstreams to check.
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = app.health_wake.notified() => {}
+        }
     }
 }
 

@@ -369,8 +369,7 @@ pub fn set_enabled(
         enabled: Some(enabled),
         ..Default::default()
     };
-    let r = update_route(store, name, &spec, actor);
-    r
+    update_route(store, name, &spec, actor)
 }
 
 #[derive(Deserialize, Serialize, Default, Debug, Clone)]

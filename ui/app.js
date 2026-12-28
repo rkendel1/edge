@@ -127,7 +127,7 @@ screens.overview = async () => {
   const draw = async () => {
     const o = await api("GET", "/api/overview");
     const st = o.status;
-    const healthText = { ok: "All routes healthy", degraded: "Degraded", attention: "Needs attention" }[o.health];
+    const healthText = { ok: "Healthy", degraded: "Degraded", attention: "Needs attention" }[o.health];
     render(
       h("div", { class: "spread" }, h("h1", {}, "Overview"), pill(o.health)),
       h("div", { class: "grid" },
@@ -136,7 +136,7 @@ screens.overview = async () => {
         card("Routes", `${o.routes.enabled} active`, `${o.routes.healthy} healthy · ${o.routes.degraded} degraded · ${o.routes.down} down · ${o.routes.disabled} disabled`),
         card("Upstreams", `${o.upstreams.healthy}/${o.upstreams.total} up`, "active health checks"),
         card("Certificates", `${o.certs.valid}/${o.certs.total} valid`, `${o.certs.pending} pending · ${o.certs.failing} failing${o.certs.next_expiry ? " · next expiry " + date(o.certs.next_expiry) : ""}`),
-        card("Traffic", `${st.requests.toLocaleString()} requests`, `config generation ${st.generation}, loaded ${ago(st.loaded_at)}`)),
+        card("Traffic", `${st.requests.toLocaleString()} request${st.requests === 1 ? "" : "s"}`, `config generation ${st.generation}, loaded ${ago(st.loaded_at)}`)),
       h("h2", {}, "Recent errors and warnings"),
       eventList(o.recent_errors, "No warnings or errors since start."),
       h("h2", {}, "Recent events"),
@@ -160,19 +160,19 @@ screens.routes = async (params) => {
     const routes = await api("GET", "/api/routes");
     const rows = routes.map((r) => h("tr", {},
       h("td", {}, h("strong", {}, r.name), h("div", { class: "small muted" }, r.kind === "static" ? "static files" : "reverse proxy")),
-      h("td", {}, r.urls.map((u) => h("div", { class: "mono" }, u.startsWith("http") && !u.includes("<") ? h("a", { href: u, target: "_blank", rel: "noopener" }, u) : u))),
-      h("td", {}, r.targets.map((t) => h("div", { class: "mono" }, t))),
-      h("td", {}, r.tls === "off" ? pill("off") : pill(r.https === "ok" ? "valid" : r.https), h("div", { class: "small muted" }, r.tls === "off" ? "HTTP only" : "HTTPS (" + r.tls + ")")),
-      h("td", {}, pill(r.health), r.kind === "proxy" && r.enabled ? h("div", { class: "small muted" }, `${r.upstreams.filter((u) => u.healthy).length}/${r.upstreams.length} up · checked ${ago(r.last_check)}`) : null),
+      h("td", { "data-label": "Address" }, r.urls.map((u) => h("div", { class: "mono" }, u.startsWith("http") && !u.includes("<") ? h("a", { href: u, target: "_blank", rel: "noopener" }, u) : u))),
+      h("td", { "data-label": "Destination" }, r.targets.map((t) => h("div", { class: "mono" }, t))),
+      h("td", { "data-label": "HTTPS" }, r.tls === "off" ? pill("off") : pill(r.https === "ok" ? "valid" : r.https), h("div", { class: "small muted" }, r.tls === "off" ? "HTTP only" : "HTTPS (" + r.tls + ")")),
+      h("td", { "data-label": "Health" }, pill(r.health), r.kind === "proxy" && r.enabled ? h("div", { class: "small muted" }, `${r.upstreams.filter((u) => u.healthy).length}/${r.upstreams.length} up · ${r.last_check ? "checked " + ago(r.last_check) : "not checked yet"}`) : null),
       h("td", { class: "nowrap" },
         h("button", { class: "link", onclick: () => editRoute(r, draw) }, "Edit"),
         h("button", { class: "link", onclick: (ev) => testRoute(r.name, ev.target) }, "Test"),
-        h("a", { class: "button link", href: `#/logs?route=${encodeURIComponent(r.name)}` }, "Logs"),
+        h("a", { class: "link", href: `#/logs?route=${encodeURIComponent(r.name)}` }, "Logs"),
         h("button", { class: "link", onclick: (ev) => act(ev.target, () => api("POST", `/api/routes/${r.name}/${r.enabled ? "disable" : "enable"}`), r.enabled ? "Route disabled" : "Route enabled").then(draw) }, r.enabled ? "Disable" : "Enable"),
         h("button", { class: "link danger", onclick: (ev) => { if (confirm(`Remove route "${r.name}"? The previous configuration is kept in history.`)) act(ev.target, () => api("DELETE", `/api/routes/${r.name}`), "Route removed").then(draw); } }, "Remove"))));
     render(
       h("div", { class: "spread" }, h("h1", {}, "Routes"), h("button", { class: "primary", onclick: () => editRoute(null, draw) }, "Add route")),
-      routes.length ? h("div", { class: "table-wrap" }, h("table", {},
+      routes.length ? h("div", { class: "table-wrap" }, h("table", { class: "stack" },
         h("thead", {}, h("tr", {}, ["Name", "Address", "Destination", "HTTPS", "Health", ""].map((t) => h("th", {}, t)))),
         h("tbody", {}, rows)))
         : h("div", { class: "panel" }, h("p", {}, "No routes yet. Add one to publish an application."), h("p", { class: "muted small" }, "CLI equivalent: edge expose myapp 3000 --domain example.com")),
@@ -194,7 +194,7 @@ async function testRoute(name, btn) {
 function editRoute(r, after) {
   const isNew = !r;
   const f = {
-    name: h("input", { name: "name", value: r ? r.name : "", required: true, pattern: "[a-z0-9_-]{1,63}", disabled: !isNew, autocomplete: "off" }),
+    name: h("input", { name: "name", value: r ? r.name : "", required: true, pattern: "[a-z0-9_\\-]{1,63}", disabled: !isNew, autocomplete: "off" }),
     targets: h("input", { name: "targets", value: r ? r.targets.join(", ") : "", required: true, placeholder: "3000  or  10.0.0.5:8080, 10.0.0.6:8080  or  /srv/site", autocomplete: "off" }),
     domains: h("input", { name: "domains", value: r ? r.domains.join(", ") : "", placeholder: "example.com, www.example.com", autocomplete: "off" }),
     path: h("input", { name: "path", value: r ? r.path : "/" }),
@@ -243,15 +243,15 @@ screens.certs = async () => {
   const draw = async () => {
     const certs = await api("GET", "/api/certs");
     render(h("h1", {}, "Certificates"),
-      certs.length ? h("div", { class: "table-wrap" }, h("table", {},
+      certs.length ? h("div", { class: "table-wrap" }, h("table", { class: "stack" },
         h("thead", {}, h("tr", {}, ["Domain", "State", "Issuer", "Expires", "Renewal", ""].map((t) => h("th", {}, t)))),
         h("tbody", {}, certs.map((c) => [
           h("tr", {},
             h("td", {}, h("strong", {}, c.domain), h("div", { class: "small muted" }, c.ui ? "management UI" : (c.routes.join(", ") || "—"))),
-            h("td", {}, pill(c.state), h("div", { class: "small muted" }, c.source)),
-            h("td", {}, c.issuer || "—"),
-            h("td", { class: "nowrap" }, c.not_after ? `${date(c.not_after)} (${dur(Math.max(0, c.not_after - now()))})` : "—"),
-            h("td", { class: "small" },
+            h("td", { "data-label": "State" }, pill(c.state), h("div", { class: "small muted" }, c.source)),
+            h("td", { "data-label": "Issuer" }, c.issuer || "—"),
+            h("td", { class: "nowrap", "data-label": "Expires" }, c.not_after ? `${date(c.not_after)} (${dur(Math.max(0, c.not_after - now()))})` : "—"),
+            h("td", { class: "small", "data-label": "Renewal" },
               c.source === "manual" ? "manual (not renewed by edge)" : [
                 h("div", {}, `last attempt: ${ago(c.last_attempt)}${c.last_challenge ? " via " + c.last_challenge : ""}`),
                 h("div", {}, `last success: ${ago(c.last_success)}`),
@@ -342,11 +342,12 @@ screens.settings = async () => {
     patch.access_log = access.checked;
     try {
       const r = await api("PUT", "/api/settings", patch);
-      status.replaceChildren(h("div", { class: "notice ok" }, "Saved and applied.", r.restart_required.length ? ` Restart edge for: ${r.restart_required.join(", ")}.` : ""));
+      toast("Saved and applied." + (r.restart_required.length ? ` Restart edge for: ${r.restart_required.join(", ")}.` : ""));
+      await route(); // re-render so the audit trail and history show this change
     } catch (e) { status.replaceChildren(errorBox(e)); }
   } },
     h("h2", {}, "Listeners"),
-    h("div", { class: "form-grid" }, num("http_port"), num("https_port"), txt("bind", "Empty = all interfaces.", "all interfaces"), num("max_connections", "0 = unlimited. Restart required."))),
+    h("div", { class: "form-grid" }, num("http_port"), num("https_port"), txt("bind", "Empty = all interfaces.", "all interfaces"), num("max_connections", "0 = unlimited. Restart required.")),
     h("h2", {}, "Certificates"),
     h("div", { class: "form-grid" }, txt("acme_email", "Optional contact for the certificate authority.", "you@example.com"), h("label", {}, "Certificate authority", dir), num("renew_before_days")),
     h("p", { class: "muted small" }, "Certificates and the ACME account are stored in ", h("code", {}, s.state_dir), " (restart to change)."),
