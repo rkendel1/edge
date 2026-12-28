@@ -59,8 +59,9 @@ What happens:
 
 **Pinning the Resolver.**
 
-- `/etc/edge/edge.toml` belongs to the `edge` user. An application started by any other user must therefore pass `--resolver-url`, and `--ca-file` for a private CA; otherwise `vars exec` refuses to run. Without the pin, whoever controls Edge's config could redirect the application's key.
-- With a pinned URL, the config's `ca_file` is ignored.
+- `/etc/edge/edge.toml` belongs to the `edge` user. An application started by any other user must therefore pass `--resolver-url`, and `--ca-file` for a private CA; otherwise `vars exec` refuses to run. Without the pin, whoever controls Edge's config could redirect the application's key, or choose which mapping it reads.
+- With `--resolver-url`, **nothing** is read from Edge's config: not the CA, the environment list, or the mapping prefix (`--vars-prefix`, default `vars`). The command works on hosts without Edge's config.
+- Without a pin, the config is read once, from a regular file owned by the caller. Ownership is checked on the same open file, so it can't be swapped between the check and the read.
 
 **Names that can never be mapped.**
 

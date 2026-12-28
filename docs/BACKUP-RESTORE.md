@@ -106,7 +106,7 @@ sudo edge doctor
 
    Installing first creates the `edge` user and gives it `/etc/edge` and `/var/lib/edge`, so the restored files get the right owner.
 2. Copy the backup to the host, for example into `/var/backups/edge/`, and verify it with `--dry-run`.
-3. Restore over the fresh install:
+3. Restore over the fresh install. Without an installation, a backup whose state directory isn't `/var/lib/edge` also needs `--state-dir <that path>` to confirm it:
 
    ```bash
    sudo edge restore /var/backups/edge/20261228-0300 --force
@@ -138,13 +138,9 @@ The DR test (`tests/backup.rs`) covers this. It sets up a real Pebble ACME certi
 ### What restore will and won't write
 
 - **Verify first.** The backup is verified completely (every SHA-256) before anything is written. A failure leaves the host unchanged.
-- **Destinations.** Restore writes only to:
-  - the target config path and its `history/` directory,
-  - the state directory: this installation's, which must match the backup's,
-  - manual-TLS certificate files inside the config or state directory.
-
-  The manifest can't redirect a write anywhere else.
-- **Manual-TLS files elsewhere,** such as `/etc/ssl/private/…`, are not written. Restore prints `copy manually: <backup file> -> <path>` for each, so you can check and copy them yourself.
+- **Destinations.** Restore writes only to the target config path, its `history/` directory, and the state directory. The manifest can't redirect a write anywhere else.
+- **State directory.** On an existing installation, the backup's state directory must match the installation's. With nothing installed, it must be the standard `/var/lib/edge`, or a path you confirm explicitly with `--state-dir DIR`. This way, a modified backup can't choose where root writes. System locations (`/etc`, `/usr`, `/root`, …) are refused even when confirmed.
+- **Manual-TLS files.** Restore never writes these, wherever they are (their paths come from the backed-up config). It prints `copy manually: <backup file> -> <path>` for each, so you can check and copy them yourself.
 - **Root owns nothing restored.** Root reads and verifies the backup. On an installed host, the `edge` user writes the files.
 - **Modes.**
   - Secret-bearing files are restored as 0600.
