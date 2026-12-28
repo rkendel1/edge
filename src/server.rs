@@ -181,6 +181,8 @@ pub struct App {
     pub health_wake: tokio::sync::Notify,
     pub cert_status: Mutex<HashMap<String, crate::acme::DomainStatus>>,
     pub requests: AtomicU64,
+    /// (last successful load/reload, last failed reload: (time, error)).
+    pub last_reload: Mutex<(u64, Option<(u64, String)>)>,
     pub listen: (SocketAddr, SocketAddr),
     pub ui_addr: Option<SocketAddr>,
     pub ui: crate::ui::UiState,
@@ -207,11 +209,16 @@ async fn metrics_loop(app: Arc<App>) {
         Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
     };
     let mut last = (ticks(), std::time::Instant::now());
+    let mut first = true;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // First sample immediately (memory is exact; CPU needs an interval, so it starts as None).
+        if !first {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         let t = ticks();
         let now = std::time::Instant::now();
         let cpu = match (last.0, t) {
+            _ if first => None,
             (Some(a), Some(b)) => Some(
                 (b.saturating_sub(a)) as f64 / hz / now.duration_since(last.1).as_secs_f64()
                     * 100.0,
@@ -235,6 +242,7 @@ async fn metrics_loop(app: Arc<App>) {
             threads: field("Threads:"),
             open_fds: fds,
         };
+        first = false;
     }
 }
 
@@ -285,7 +293,18 @@ impl App {
 
     /// Re-read the config file and atomically swap it in. On any error the
     /// running configuration stays in place.
+    /// Re-read the config file and swap it in; records the outcome for diagnostics.
     pub async fn reload(&self) -> Result<String, String> {
+        let r = self.reload_inner().await;
+        let mut lr = self.last_reload.lock().unwrap();
+        match &r {
+            Ok(_) => lr.0 = crate::util::unix_now(),
+            Err(e) => lr.1 = Some((crate::util::unix_now(), e.clone())),
+        }
+        r
+    }
+
+    async fn reload_inner(&self) -> Result<String, String> {
         let _g = self.reload_lock.lock().await;
         let cfg = self.store.load()?;
         cfg.validate_deep()
@@ -585,6 +604,7 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
         health_wake: tokio::sync::Notify::new(),
         cert_status: Mutex::new(HashMap::new()),
         requests: AtomicU64::new(0),
+        last_reload: Mutex::new((crate::util::unix_now(), None)),
         listen: (http_addr, https_addr),
         ui_addr,
         ui: crate::ui::UiState::default(),

@@ -53,6 +53,10 @@ pub struct ResolverConfig {
     pub vars_prefix: String,
     #[serde(default = "default_resolver_timeout")]
     pub timeout_secs: u64,
+    /// Optional PEM file of CA certificates to trust *instead of* the public (Mozilla) roots,
+    /// for a Resolver whose certificate comes from a private CA. Verification is never disabled.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca_file: String,
 }
 
 fn default_environments() -> Vec<String> {
@@ -506,6 +510,9 @@ impl Config {
                     "resolver: vars_prefix {:?} is not a valid reference segment",
                     r.vars_prefix
                 ));
+            }
+            if !r.ca_file.is_empty() && !r.url.starts_with("https://") {
+                errs.push("resolver: ca_file only applies to an https:// url".into());
             }
             if r.timeout_secs == 0 || r.timeout_secs > 120 {
                 errs.push("resolver: timeout_secs must be between 1 and 120".into());

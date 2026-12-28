@@ -21,6 +21,14 @@ use crate::warn;
 pub type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
 
 pub fn build_client(connect_timeout: Duration) -> HttpClient {
+    build_client_with_roots(connect_timeout, crate::http_util::webpki_root_store())
+}
+
+/// Like `build_client`, trusting exactly `roots` (certificate and hostname verification stay on).
+pub fn build_client_with_roots(
+    connect_timeout: Duration,
+    roots: rustls::RootCertStore,
+) -> HttpClient {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_connect_timeout(Some(connect_timeout));
@@ -30,7 +38,7 @@ pub fn build_client(connect_timeout: Duration) -> HttpClient {
     ))
     .with_safe_default_protocol_versions()
     .expect("protocol versions")
-    .with_root_certificates(crate::http_util::webpki_root_store())
+    .with_root_certificates(roots)
     .with_no_client_auth();
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)

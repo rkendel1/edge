@@ -4,6 +4,7 @@ mod api;
 mod certs;
 mod cli;
 mod config;
+mod doctor;
 mod files;
 mod http_util;
 mod log;

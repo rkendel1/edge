@@ -338,6 +338,9 @@ fn status_view(app: &App) -> Value {
         "routes": rt.routes.len(), "listen_http": app.listen.0.to_string(), "listen_https": app.listen.1.to_string(),
         "listen_ui": app.ui_addr.map(|a| a.to_string()).unwrap_or_default(),
         "requests": app.requests.load(Ordering::Relaxed), "connections": app.connections.load(Ordering::Relaxed),
+        "max_connections": rt.config.server.max_connections,
+        "last_reload_ok": app.last_reload.lock().unwrap().0,
+        "last_reload_error": app.last_reload.lock().unwrap().1.as_ref().map(|(t, e)| json!({"at": t, "error": e})),
         "cpu_percent": m.cpu_percent, "rss_bytes": m.rss_bytes, "threads": m.threads, "open_fds": m.open_fds,
     })
 }

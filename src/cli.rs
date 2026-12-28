@@ -64,6 +64,10 @@ Routes and certificates:
   cert retry <domain>                    Retry a failed certificate now (skips backoff)
 
 Operations:
+  doctor [--json] [--strict]             Diagnose binary, server, config, HTTPS, management,
+                                         Resolver (optional) and filesystem: PASS/WARN/FAIL + fixes
+  preflight [--external] [--json]        Check a deployment before starting (ports, account,
+                                         permissions, ACME, UI security, Resolver, backups)
   status                                 Is the server running? Version, uptime, resources
   health                                 Upstream health per route
   logs [-f] [-n N] [--level L] [--category C] [--route R] [--grep TEXT]
@@ -82,6 +86,8 @@ Config file: --config PATH, else $EDGE_CONFIG, else /etc/edge/edge.toml
 ";
 
 const BOOL_FLAGS: &[&str] = &[
+    "strict",
+    "external",
     "strip-path",
     "spa",
     "browse",
@@ -737,11 +743,21 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "run" => {
             args.only(&[])?;
             let path = store.path.clone();
-            tokio::runtime::Builder::new_multi_thread()
+            let r = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?
-                .block_on(crate::server::run(path))
+                .block_on(crate::server::run(path));
+            if let Err(e) = &r {
+                // Recorded for `edge doctor` (best effort; the state dir may itself be the problem).
+                let state = store
+                    .load()
+                    .map(|c| c.state_dir())
+                    .unwrap_or_else(|_| PathBuf::from(config::DEFAULT_STATE_DIR));
+                let line = json!({"ts": util::unix_now(), "error": e}).to_string();
+                let _ = util::append_line(&state.join("startup-failures.jsonl"), &line, 0o600);
+            }
+            r
         }
         "expose" => cmd_expose(&args, &store),
         "route" => cmd_route(&args, &store),
@@ -749,6 +765,24 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
         "config" => cmd_config(&args, &store),
         "logs" => cmd_logs(&args, &store),
         "ui" => cmd_ui(&args, &store),
+        "doctor" | "preflight" => {
+            args.only(&["json", "strict", "external"])?;
+            let rep = if cmd == "doctor" {
+                crate::doctor::doctor(&store)
+            } else {
+                crate::doctor::preflight(&store, args.has("external"))
+            };
+            if args.has("json") {
+                println!("{}", serde_json::to_string_pretty(&rep.json(cmd)).unwrap());
+            } else {
+                rep.print(&format!("edge {cmd} ({})", store.path.display()));
+            }
+            if rep.failed(args.has("strict")) {
+                Err(format!("{cmd} found failures"))
+            } else {
+                Ok(())
+            }
+        }
         "vars" => cmd_vars(&args, &store, child),
         "validate" => {
             let cfg = store.load()?;
