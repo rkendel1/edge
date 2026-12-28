@@ -161,7 +161,12 @@ fn backup_refuses_links_and_restore_refuses_foreign_destinations() {
     m["files"][0]["restore_to"] = serde_json::json!(evil.display().to_string());
     std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
     std::fs::remove_file(&cfg).unwrap();
-    let o = run(&["restore", b.to_str().unwrap()]);
+    let o = run(&[
+        "restore",
+        b.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
     assert!(
         !o.status.success()
             && String::from_utf8_lossy(&o.stderr).contains("not a location this backup may write"),
@@ -320,7 +325,20 @@ fn fresh_root_restore_cannot_be_steered_by_the_backup() {
     std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
     std::fs::remove_dir_all(src.join("state")).unwrap();
     std::fs::remove_file(&cfg).unwrap();
+    // Without an installation, a non-standard state directory needs the operator's confirmation.
     let o = run(&["restore", b.to_str().unwrap()]);
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--state-dir"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let sd = src.join("state");
+    let o = run(&[
+        "restore",
+        b.to_str().unwrap(),
+        "--state-dir",
+        sd.to_str().unwrap(),
+    ]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(
         !evil.exists(),
@@ -344,7 +362,8 @@ fn fresh_root_restore_cannot_be_steered_by_the_backup() {
         }
     }
     std::fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
-    let o = run(&["restore", b.to_str().unwrap()]);
+    // Even confirmed, a system location is refused.
+    let o = run(&["restore", b.to_str().unwrap(), "--state-dir", "/etc/cron.d"]);
     assert!(
         !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("system directory"),
         "{}",
@@ -421,4 +440,62 @@ fn sha256_hex(d: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+#[test]
+fn root_never_prints_a_symlinked_config() {
+    if !root_or_skip("root_never_prints_a_symlinked_config") {
+        return;
+    }
+    let base = temp_dir("root-leak");
+    // A stand-in for a root-only file (never a real system secret).
+    let secret = base.join("fake-shadow");
+    std::fs::write(&secret, "root:$y$FAKE-SECRET-HASH:19000:0:99999:7:::\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // install re-run over a config the service user replaced with a link.
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("etc/edge")).unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("etc/edge/edge.toml")).unwrap();
+    let o = Command::new(BIN)
+        .args(["install", "--root", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!o.status.success(), "{all}");
+    assert!(
+        !all.contains("FAKE-SECRET"),
+        "install printed the link target: {all}"
+    );
+    // vars exec as root without a pin: same.
+    let o = Command::new(BIN)
+        .arg("--config")
+        .arg(root.join("etc/edge/edge.toml"))
+        .args([
+            "vars",
+            "exec",
+            "--app",
+            "a",
+            "--env",
+            "prod",
+            "--key-file",
+            secret.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!o.status.success(), "{all}");
+    assert!(
+        !all.contains("FAKE-SECRET"),
+        "vars exec printed the link target: {all}"
+    );
 }

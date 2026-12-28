@@ -258,12 +258,22 @@ pub fn load_for_restore(dir: &Path) -> Result<Value, String> {
     Ok(json!({"dir": dir.display().to_string(), "manifest": m, "data": data}))
 }
 
-pub fn restore(dir: &Path, store: &ConfigStore, force: bool) -> Result<Value, String> {
-    apply(&load_for_restore(dir)?, store, force)
+pub fn restore(
+    dir: &Path,
+    store: &ConfigStore,
+    force: bool,
+    confirm_state: Option<&Path>,
+) -> Result<Value, String> {
+    apply(&load_for_restore(dir)?, store, force, confirm_state)
 }
 
 /// Apply a verified backup to this installation (run as the service user on an installed host).
-pub fn apply(payload: &Value, store: &ConfigStore, force: bool) -> Result<Value, String> {
+pub fn apply(
+    payload: &Value,
+    store: &ConfigStore,
+    force: bool,
+    confirm_state: Option<&Path>,
+) -> Result<Value, String> {
     let m = &payload["manifest"];
     let dir = Path::new(payload["dir"].as_str().unwrap_or(""));
     let file_data = |name: &str| {
@@ -309,7 +319,7 @@ pub fn apply(payload: &Value, store: &ConfigStore, force: bool) -> Result<Value,
     // Only these destinations are acceptable, whatever the manifest says: the config path, its
     // history directory, the backed-up config's state directory, and the manual cert/key files
     // that config names. A modified manifest cannot direct the restore to write elsewhere.
-    let (allowed, manual_elsewhere) = allowed_destinations(&file_data, m, store)?;
+    let (allowed, manual_elsewhere) = allowed_destinations(&file_data, m, store, confirm_state)?;
     for f in m["files"].as_array().unwrap() {
         let dest = PathBuf::from(f["restore_to"].as_str().unwrap_or(""));
         if !allowed(&dest) {
@@ -374,6 +384,7 @@ fn allowed_destinations(
     file_data: &dyn Fn(&str) -> Result<Vec<u8>, String>,
     m: &Value,
     store: &ConfigStore,
+    confirm_state: Option<&Path>,
 ) -> Result<Allowed, String> {
     let cfg_entry = m["files"]
         .as_array()
@@ -393,7 +404,22 @@ fn allowed_destinations(
             }
             installed.state_dir()
         }
-        _ => backed_up.state_dir(),
+        // No installation to compare with: the backup names its own state directory, and a
+        // modified backup must not choose where files go. Accept the standard location, or a
+        // path the operator confirms explicitly.
+        _ => {
+            let st = backed_up.state_dir();
+            let standard = crate::config::Config::default().state_dir();
+            if st != standard && confirm_state != Some(st.as_path()) {
+                return Err(format!(
+                    "the backup's state_dir is {} (not the standard {}); if that is intended, re-run with --state-dir {}. Nothing was restored",
+                    st.display(),
+                    standard.display(),
+                    st.display()
+                ));
+            }
+            st
+        }
     };
     if let Some(why) = system_location(&state) {
         return Err(format!(
@@ -404,19 +430,13 @@ fn allowed_destinations(
     let config_path = store.path.clone();
     let config_dir = config_path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let history = config_dir.join("history");
+    // Manual-TLS certificate files are never written by a restore (their paths come from the
+    // backed-up config): each is listed for the operator to check and copy.
     let manual_elsewhere: Vec<PathBuf> = backed_up
         .routes
         .iter()
         .filter(|r| r.tls == TlsMode::Manual)
         .flat_map(|r| [PathBuf::from(&r.cert_file), PathBuf::from(&r.key_file)])
-        .filter(|p| !(p.starts_with(&config_dir) || p.starts_with(&state)))
-        .collect();
-    let manual_inside: Vec<PathBuf> = backed_up
-        .routes
-        .iter()
-        .filter(|r| r.tls == TlsMode::Manual)
-        .flat_map(|r| [PathBuf::from(&r.cert_file), PathBuf::from(&r.key_file)])
-        .filter(|p| p.starts_with(&config_dir) || p.starts_with(&state))
         .collect();
     let elsewhere = manual_elsewhere.clone();
     let allowed = move |p: &Path| {
@@ -438,7 +458,6 @@ fn allowed_destinations(
                 || p == state.join("acme").join("account.json")
                 || p == state.join("audit.jsonl")
                 || p == state.join("ui-password.json")
-                || manual_inside.iter().any(|m| m == p)
                 || elsewhere.iter().any(|m| m == p))
     };
     Ok((Box::new(allowed), manual_elsewhere))

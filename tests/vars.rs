@@ -416,6 +416,35 @@ async fn real_resolver_end_to_end() {
         std::fs::read_to_string(&marker).unwrap().trim(),
         "delivered"
     );
+    // Pinned: the caller names the Resolver; Edge's config is not read at all (here it doesn't
+    // even exist), so whoever controls that file cannot redirect the application's key.
+    std::fs::remove_file(&marker).unwrap();
+    let o = Command::new(BIN)
+        .args([
+            "--config",
+            dir.join("no-such-edge.toml").to_str().unwrap(),
+            "vars",
+            "exec",
+            "--app",
+            "storefront",
+            "--env",
+            "prod",
+            "--key-file",
+            kf_app.to_str().unwrap(),
+            "--resolver-url",
+            &r.url,
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        "delivered"
+    );
     // ... and the same app's existing direct Resolver access is unchanged.
     assert_eq!(
         r.call(

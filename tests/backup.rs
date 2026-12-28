@@ -72,6 +72,8 @@ async fn backup_destroy_restore_recover() {
     std::io::Write::write_all(&mut c.stdin.take().unwrap(), b"disaster recovery pw\n").unwrap();
     assert!(c.wait().unwrap().success());
     let audit_before = std::fs::read_to_string(edge.dir.join("state/audit.jsonl")).unwrap();
+    let password_before =
+        std::fs::read(edge.dir.join("state/ui-password.json")).expect("UI password set");
     let history_before = edge.cli_ok(&["config", "history"]).lines().count();
 
     // ---- 2. Backup (while running) ----
@@ -164,7 +166,21 @@ async fn backup_destroy_restore_recover() {
     drop(pebble); // the CA is gone too: the certificate must come from the backup, not reissuance
 
     // ---- 4. Restore ----
-    let out = edge.cli_ok(&["restore", b.to_str().unwrap()]);
+    // With no installation left, a non-standard state directory must be confirmed explicitly
+    // (a modified backup must not choose where root writes).
+    let o = edge.cli(&["restore", b.to_str().unwrap()]);
+    assert!(
+        !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--state-dir"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let sd = edge.dir.join("state");
+    let out = edge.cli_ok(&[
+        "restore",
+        b.to_str().unwrap(),
+        "--state-dir",
+        sd.to_str().unwrap(),
+    ]);
     assert!(
         out.contains("restore separately: Edge's Resolver API key"),
         "{out}"
@@ -215,6 +231,11 @@ async fn backup_destroy_restore_recover() {
     assert!(
         audit_after.contains("restore from backup"),
         "restore is itself audited"
+    );
+    assert_eq!(
+        std::fs::read(edge.dir.join("state/ui-password.json")).unwrap(),
+        password_before,
+        "UI password hash restored"
     );
     assert_eq!(
         edge.cli_ok(&["config", "history"]).lines().count(),

@@ -295,9 +295,8 @@ pub fn install(args: &Args, store: &ConfigStore) -> Result<(), String> {
 
     let conf_store = ConfigStore::new(&conf);
     if conf_store.exists() {
-        conf_store
-            .load()
-            .map_err(|e| format!("existing config is invalid; fix it before installing: {e}"))?;
+        // Root reads a file the service user owns: never through a link, never quoting it.
+        config::read_untrusted(&conf)?;
         println!("Kept existing config  {}", conf.display());
     } else {
         util::ensure_dir(conf.parent().unwrap(), 0o755).map_err(|e| e.to_string())?;
@@ -327,7 +326,7 @@ pub fn install(args: &Args, store: &ConfigStore) -> Result<(), String> {
         // The service runs as the unprivileged `edge` user, which must own its config
         // (UI changes are saved by the server) and state (certificates, account).
         let (uid, gid) = ensure_service_user()?;
-        let state = conf_store.load()?.state_dir();
+        let state = config::read_untrusted(&conf)?.0.state_dir();
         // Only the fixed locations the service unit uses are ever given to the service user:
         // never a path taken from the (edge-writable) config.
         if conf != Path::new("/etc/edge/edge.toml") || state != Path::new("/var/lib/edge") {
@@ -363,7 +362,7 @@ pub fn install(args: &Args, store: &ConfigStore) -> Result<(), String> {
     if existing_unit.is_some() {
         systemctl(&["restart", "edge"])?;
     }
-    let cfg = conf_store.load()?;
+    let cfg = health_socket(&conf_store);
     if wait_for_version(&cfg, None, Duration::from_secs(15)).is_ok() {
         println!("edge is running. Next: edge expose <name> <port> --domain <your-domain>");
         Ok(())
@@ -821,7 +820,15 @@ pub fn run_request(path: &Path, store: &ConfigStore) -> Result<(), String> {
     let text = text?;
     let req: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     let action = req["action"].as_str().unwrap_or("").to_string();
-    let result = validate_request(&req).and_then(|args| upgrade(&args, store));
+    let latest = || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(check_latest(&Config::default()))
+            .map_err(|e| e.error)
+    };
+    let result = validate_request(&req, &latest).and_then(|args| upgrade(&args, store));
     let rec = serde_json::json!({
         "action": action, "ok": result.is_ok(), "actor": req["actor"], "finished_at": util::unix_now(),
         "message": match &result { Ok(()) => format!("{action} completed; running {}", current_version_on_disk()), Err(e) => e.clone() },
@@ -853,7 +860,10 @@ fn read_request_file(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-fn validate_request(req: &serde_json::Value) -> Result<Args, String> {
+fn validate_request(
+    req: &serde_json::Value,
+    latest: &dyn Fn() -> Result<String, String>,
+) -> Result<Args, String> {
     let action = req["action"].as_str().unwrap_or("");
     // Only upgrades to a newer release. Rollback installs whatever binary was there before,
     // which may predate security fixes, so it needs the host operator: `sudo edge rollback`.
@@ -863,7 +873,15 @@ fn validate_request(req: &serde_json::Value) -> Result<Args, String> {
         ));
     }
     let mut flags = Vec::new();
-    if let Some(v) = req["version"].as_str() {
+    // "Latest" is resolved to a concrete version first, so it is held to the same rule: the
+    // latest stable release may be older than an installed release candidate.
+    let requested = match req["version"].as_str() {
+        Some(v) => v.to_string(),
+        None => latest()
+            .map_err(|e| format!("refusing request: cannot determine the latest release: {e}"))?,
+    };
+    {
+        let v = requested.as_str();
         let v =
             strict_version(v).ok_or_else(|| format!("refusing request: invalid version {v:?}"))?;
         if !version_newer(&v, env!("CARGO_PKG_VERSION")) {
@@ -908,7 +926,7 @@ mod tests {
                 "{bad:?} accepted"
             );
         }
-        let req = |v: serde_json::Value| validate_request(&v);
+        let req = |v: serde_json::Value| validate_request(&v, &|| Ok("0.1.0".to_string()));
         assert!(req(serde_json::json!({"action": "x"})).is_err());
         assert!(
             req(serde_json::json!({"action": "upgrade", "version": "1.2.3-x/../../evil/v1"}))
@@ -942,8 +960,19 @@ mod tests {
             Some("99.0.0")
         );
         assert!(
-            req(serde_json::json!({"action": "upgrade"})).is_ok(),
-            "latest"
+            req(serde_json::json!({"action": "upgrade"}))
+                .err()
+                .unwrap()
+                .contains("not newer"),
+            "a 'latest' older than the installed version is refused"
+        );
+        assert_eq!(
+            validate_request(&serde_json::json!({"action": "upgrade"}), &|| Ok(
+                "99.0.0".into()
+            ))
+            .unwrap()
+            .get("version"),
+            Some("99.0.0")
         );
     }
 

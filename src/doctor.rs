@@ -1021,7 +1021,7 @@ fn port_check(r: &mut Report, label: &str, addr: &str, running: bool) {
         Ok(_) => r.add("local", format!("{label} port"), Level::Pass, format!("{addr} is free"), ""),
         Err(e) if running => r.add("local", format!("{label} port"), Level::Info, format!("{addr} is in use ({e}); edge is running and holds it"), ""),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            r.add("local", format!("{label} port"), Level::Info, format!("{addr} needs privilege to test from this user ({e})"), "The systemd unit grants CAP_NET_BIND_SERVICE; run preflight with sudo to test binding.")
+            r.add("local", format!("{label} port"), Level::Info, format!("{addr} needs privilege to test from this user ({e})"), "The systemd unit grants the service CAP_NET_BIND_SERVICE, so this is expected when checking as the service user. To test the bind itself: sudo systemctl start edge, then edge doctor.")
         }
         Err(e) => r.add("local", format!("{label} port"), Level::Fail, format!("{addr} is not available: {e}"), format!("Find the holder: ss -ltnp 'sport = :{}'", addr.rsplit(':').next().unwrap_or(""))),
     }

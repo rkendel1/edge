@@ -116,7 +116,7 @@ sudo edge preflight --external
 
 - `[local]`: `PASS HTTP port …:80 is free` and `PASS HTTPS port …:443 is free`, unless edge is already running.
 - `[filesystem]`: everything `PASS`.
-- `--external` adds DNS resolution and outbound reachability of the ACME directory.
+- `--external` resolves each HTTPS domain and shows the addresses (`INFO DNS example.com resolves to …`). Confirm those are this server's public addresses; behind NAT or a cloud load balancer they won't be on a local interface. Outbound access to the CA shows up in step 5.
 
 It prints `UNTESTED` (never `PASS`) for inbound reachability from the internet: that can only be tested from outside, in step 6.
 

@@ -619,6 +619,51 @@ impl Config {
     }
 }
 
+/// Read a config file that someone else may control, the way a more privileged caller must:
+/// one open without following a final symlink, ownership taken from that same descriptor (no
+/// check-then-use race), a small regular file, and errors that never quote the content (a
+/// parse error of a file swapped for /etc/shadow would print its first line).
+pub fn read_untrusted(path: &Path) -> Result<(Config, u32), String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let generic = || {
+        format!(
+            "{} is not a readable edge config (it must be a regular file, not a link); check it with: sudo -u edge edge --config {} validate",
+            path.display(),
+            path.display()
+        )
+    };
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| generic())?;
+    let m = f.metadata().map_err(|_| generic())?;
+    if !m.is_file() || m.len() > 1 << 20 {
+        return Err(generic());
+    }
+    let mut text = String::new();
+    f.take(1 << 20)
+        .read_to_string(&mut text)
+        .map_err(|_| generic())?;
+    let cfg = Config::parse(&text).map_err(|_| generic())?;
+    Ok((cfg, m.uid()))
+}
+
+impl ResolverConfig {
+    /// A Resolver pinned by the caller of `edge vars exec`: nothing taken from Edge's config.
+    pub fn pinned(url: &str, ca_file: &str, env: &str, vars_prefix: &str) -> ResolverConfig {
+        ResolverConfig {
+            url: url.into(),
+            api_key_file: String::new(),
+            environments: vec![env.into()],
+            vars_prefix: vars_prefix.into(),
+            timeout_secs: default_resolver_timeout(),
+            ca_file: ca_file.into(),
+        }
+    }
+}
+
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
