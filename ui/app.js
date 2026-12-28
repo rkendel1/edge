@@ -434,6 +434,73 @@ screens.system = async () => {
 
 // ---------- variables (optional Resolver integration) ----------
 const qp = (o) => new URLSearchParams(o).toString();
+// ---------- environment files ----------
+// The files on disk are the source of truth: every view re-reads them, and a write names the
+// revision it saw. Values stay hidden until asked for, one at a time.
+screens.env = async (params) => {
+  const name = params.get("file");
+  if (!name) {
+    const files = await api("GET", "/api/env");
+    const stacks = [...new Set(files.map((f) => f.stack))].sort();
+    render(h("div", {}, h("h1", {}, "Environment"),
+      files.length ? null : h("p", { class: "muted" }, "No files listed. On the server run: sudo edge env discover"),
+      stacks.map((stack) => h("div", { class: "panel" }, h("h2", {}, stack || "other"),
+        h("table", {}, h("tbody", {}, files.filter((f) => f.stack === stack).map((f) => h("tr", {},
+          h("td", {}, h("a", { href: `#/env?file=${f.name}` }, f.name), h("div", { class: "small muted mono" }, f.path)),
+          h("td", {}, f.error ? h("span", { class: "pill bad" }, f.error) : `${f.keys.length} variables`, f.read_only ? " · read only" : ""),
+          h("td", {}, f.modified ? "changed " + ago(f.modified) : "")))))))));
+    return;
+  }
+  const url = `/api/env/${name}`;
+  const f = await api("GET", url);
+  if (f.error) { render(h("h1", {}, name), h("div", { class: "notice bad" }, f.error)); return; }
+  // On a conflict the screen is reloaded, so the next attempt is against what is there now.
+  const save = async (btn, fn, msg) => {
+    try { await act(btn, fn, msg); } finally { await route(); }
+  };
+  const edit = (key) => {
+    const k = h("input", { value: key || "", disabled: !!key, autocomplete: "off", placeholder: "NAME" });
+    const v = h("input", { type: "password", autocomplete: "new-password" });
+    const dlg = modal(key ? `Change ${key}` : "Add variable",
+      h("label", {}, "Name", k), h("label", {}, "Value", v),
+      h("div", { class: "actions" }, h("button", { class: "primary", type: "button", onclick: (ev) => {
+        const target = k.value.trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(target)) { toast("Names are letters, digits and _", true); return; }
+        const value = v.value;
+        dlg.close(); dlg.remove();
+        save(ev.target, () => api("PUT", `${url}/keys/${target}`, { value, revision: f.revision }), "Saved. Apply to restart what reads this file.");
+      } }, "Save")));
+  };
+  const row = (key) => {
+    const shown = h("span", { class: "mono" }, "••••••••");
+    const reveal = h("button", { class: "link", onclick: async (ev) => {
+      if (ev.target.textContent === "Hide") { shown.textContent = "••••••••"; ev.target.textContent = "Reveal"; return; }
+      const r = await act(ev.target, () => api("POST", `${url}/reveal`, { key }));
+      shown.textContent = r.value;
+      ev.target.textContent = "Hide";
+    } }, "Reveal");
+    return h("tr", {}, h("td", { class: "mono" }, key), h("td", {}, shown),
+      h("td", {}, reveal, f.read_only ? null : [" ",
+        h("button", { class: "link", onclick: () => edit(key) }, "Change"), " ",
+        h("button", { class: "link", onclick: (ev) => { if (confirm(`Remove ${key} from ${name}?`)) save(ev.target, () => api("DELETE", `${url}/keys/${key}`, { revision: f.revision }), "Removed"); } }, "Remove")]));
+  };
+  render(h("div", {},
+    h("div", { class: "spread" }, h("h1", {}, name), h("a", { href: "#/env" }, "All files")),
+    h("p", { class: "small muted mono" }, f.path),
+    h("div", { class: "panel" },
+      h("table", {}, h("tbody", {}, f.keys.map(row))),
+      h("div", { class: "actions" },
+        f.read_only ? h("span", { class: "muted" }, "Read only") : h("button", { class: "primary", onclick: () => edit() }, "Add variable"),
+        f.apply ? h("button", { onclick: async (ev) => {
+          if (!confirm(`Run on the server?\n\n${f.apply}`)) return;
+          const r = await act(ev.target, () => api("POST", `${url}/apply`, {}));
+          modal(r.ok ? "Applied" : "Apply failed", h("pre", { class: "log" }, r.output || "(no output)"));
+        } }, "Apply") : null)),
+    f.history.length ? h("div", { class: "panel" }, h("h2", {}, "Earlier versions"),
+      f.history.map((id) => h("div", {}, new Date(Number(id)).toISOString().replace("T", " ").slice(0, 19), " ",
+        f.read_only ? null : h("button", { class: "link", onclick: (ev) => { if (confirm("Restore this version of the file?")) save(ev.target, () => api("POST", `${url}/restore`, { id, revision: f.revision }), "Restored"); } }, "Restore")))) : null));
+};
+
 function modal(title, ...body) {
   const dlg = h("dialog", {}, h("h1", {}, title), ...body,
     h("div", { class: "actions" }, h("button", { type: "button", onclick: () => { dlg.close(); dlg.remove(); } }, "Close")));

@@ -94,6 +94,7 @@ These are numbers from one machine, not universal claims. Run `bench/run.sh` on 
 - [CLI reference](docs/cli.md)
 - [Management UI](docs/management-ui.md)
 - [Variables via @appport/resolver (optional)](docs/variables.md)
+- [Environment files](docs/environment.md)
 - [Operations and troubleshooting](docs/OPERATIONS.md)
 - [Backup and restore](docs/BACKUP-RESTORE.md)
 - [Security](docs/SECURITY.md)

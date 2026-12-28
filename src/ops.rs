@@ -590,6 +590,8 @@ pub fn upgrade(args: &Args, store: &ConfigStore) -> Result<(), String> {
         return Ok(());
     }
     systemctl(&["restart", "edge"])?;
+    // The env helper is the same binary; restart it too if it is installed.
+    let _ = systemctl(&["try-restart", "edge-env"]);
     match wait_for_version(&cfg, Some(&new_version), Duration::from_secs(20)) {
         Ok(()) => {
             println!("edge {new_version} is running.");
@@ -599,6 +601,8 @@ pub fn upgrade(args: &Args, store: &ConfigStore) -> Result<(), String> {
             eprintln!("edge {new_version} did not become healthy; rolling back to {old_version}");
             restore_previous(&exe, &prev)?;
             systemctl(&["restart", "edge"])?;
+            // The env helper is the same binary; restart it too if it is installed.
+            let _ = systemctl(&["try-restart", "edge-env"]);
             wait_for_version(&cfg, Some(old_version), Duration::from_secs(20)).map_err(|_| {
                 "rollback did not come up either; check `journalctl -u edge`".to_string()
             })?;
@@ -639,6 +643,8 @@ pub fn rollback(args: &Args, store: &ConfigStore) -> Result<(), String> {
         return Ok(());
     }
     systemctl(&["restart", "edge"])?;
+    // The env helper is the same binary; restart it too if it is installed.
+    let _ = systemctl(&["try-restart", "edge-env"]);
     let cfg = health_socket(store);
     wait_for_version(&cfg, Some(&target), Duration::from_secs(20))?;
     println!("edge {target} is running.");

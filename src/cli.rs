@@ -52,6 +52,17 @@ Variables (optional @appport/resolver integration; values are never printed):
   vars rotate <ref://...>                Create or rotate a secret (read from stdin, never echoed)
   vars grants                            Resolver grants (needs admin on Edge's key)
 
+Environment files (the stack's .env files, through a separate root helper):
+  env install                            Find the env files and start the helper (root)
+  env discover [--root DIR] [--dry-run]  Add newly appeared files to /etc/edge-env/env.toml
+  env check                              Verify every file can be read and rewritten exactly
+  env list | show <file>                 Files, and the variable names in one
+  env get <file> <NAME>                  Print one value (recorded in the audit log)
+  env set <file> <NAME>                  Set a variable; the value is read from stdin
+  env unset <file> <NAME>                Remove a variable
+  env history <file> | restore <file> <ID>   Earlier versions
+  env apply <file> [--dry-run]           Restart what reads the file, so it sees changes
+
 Routes and certificates:
   route list                             Show routes with health and HTTPS state
   route update <name> [options]          Change a route: --port P | --upstream U (repeatable),
@@ -157,7 +168,7 @@ impl Args {
     pub fn has(&self, k: &str) -> bool {
         self.get(k).is_some()
     }
-    fn only(&self, allowed: &[&str]) -> Result<(), String> {
+    pub fn only(&self, allowed: &[&str]) -> Result<(), String> {
         for (k, _) in &self.flags {
             if !allowed.contains(&k.as_str()) && k != "config" {
                 return Err(format!("unknown option --{k} (see `edge help`)"));
@@ -920,6 +931,7 @@ pub fn main(raw: Vec<String>) -> Result<(), String> {
                 Ok(())
             }
         }
+        "env" => crate::envcli::run(&args),
         "vars" => cmd_vars(&args, &store, child),
         "validate" => {
             let cfg = store.load()?;
@@ -1459,7 +1471,7 @@ fn drop_root_if_managing(cmd: &str, args: &Args, store: &ConfigStore) -> Result<
     }
     let keeps_identity = matches!(
         cmd,
-        "install" | "upgrade" | "rollback" | "help" | "version" | "backup" | "restore"
+        "install" | "upgrade" | "rollback" | "help" | "version" | "backup" | "restore" | "env"
     ) || (cmd == "vars"
         && args.pos.get(1).map(|s| s.as_str()) == Some("exec"));
     if keeps_identity {

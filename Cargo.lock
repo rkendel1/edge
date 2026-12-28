@@ -252,7 +252,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "edge"
-version = "0.2.0-rc.4"
+version = "0.2.0-rc.5"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
