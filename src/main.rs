@@ -1,7 +1,20 @@
+mod acme;
+mod admin;
 mod certs;
+mod cli;
 mod config;
+mod files;
+mod http_util;
+mod log;
+mod ops;
+mod proxy;
+mod server;
 mod util;
 
 fn main() {
-    println!("edge {}", env!("CARGO_PKG_VERSION"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = cli::main(args) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
 }

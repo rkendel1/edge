@@ -11,7 +11,7 @@
 //! a valid certificate.
 
 use arc_swap::ArcSwap;
-use rustls::crypto::ring::sign::any_supported_type;
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -49,18 +49,24 @@ pub struct LoadedCert {
 }
 
 /// Parse a PEM private key and certificate chain from text; verify they belong together.
-pub fn parse_pem_bundle(cert_pem: &[u8], key_pem: &[u8]) -> Result<(Arc<CertifiedKey>, u64, u64), String> {
+pub fn parse_pem_bundle(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(Arc<CertifiedKey>, u64, u64), String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("invalid certificate PEM: {e}"))?;
     if certs.is_empty() {
         return Err("no certificate found in PEM".into());
     }
-    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| format!("invalid private key PEM: {e}"))?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| format!("invalid private key PEM: {e}"))?;
     let signing = any_supported_type(&key).map_err(|e| format!("unsupported private key: {e}"))?;
-    let (not_before, not_after) = parse_validity(&certs[0]).ok_or("cannot read certificate validity")?;
+    let (not_before, not_after) =
+        parse_validity(&certs[0]).ok_or("cannot read certificate validity")?;
     let ck = CertifiedKey::new(certs, signing);
-    ck.keys_match().map_err(|e| format!("private key does not match certificate: {e}"))?;
+    ck.keys_match()
+        .map_err(|e| format!("private key does not match certificate: {e}"))?;
     Ok((Arc::new(ck), not_before, not_after))
 }
 
@@ -68,7 +74,12 @@ pub fn load_pem_pair(cert: &Path, key: &Path) -> Result<LoadedCert, String> {
     let c = std::fs::read(cert).map_err(|e| format!("cannot read {}: {e}", cert.display()))?;
     let k = std::fs::read(key).map_err(|e| format!("cannot read {}: {e}", key.display()))?;
     let (key, not_before, not_after) = parse_pem_bundle(&c, &k)?;
-    Ok(LoadedCert { key, not_before, not_after, source: CertSource::Manual })
+    Ok(LoadedCert {
+        key,
+        not_before,
+        not_after,
+        source: CertSource::Manual,
+    })
 }
 
 // ---- Minimal DER walk to the Validity field of an X.509 certificate. ----
@@ -165,31 +176,51 @@ pub fn load_stored(state_dir: &Path, domain: &str) -> Result<Option<LoadedCert>,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
     };
-    let (key, nb, na) = parse_pem_bundle(&data, &data).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok(Some(LoadedCert { key, not_before: nb, not_after: na, source: CertSource::Acme }))
+    let (key, nb, na) =
+        parse_pem_bundle(&data, &data).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(Some(LoadedCert {
+        key,
+        not_before: nb,
+        not_after: na,
+        source: CertSource::Acme,
+    }))
 }
 
 /// Validate then atomically store a newly issued bundle, keeping the previous one.
-pub fn store_bundle(state_dir: &Path, domain: &str, key_pem: &str, chain_pem: &str) -> Result<LoadedCert, String> {
+pub fn store_bundle(
+    state_dir: &Path,
+    domain: &str,
+    key_pem: &str,
+    chain_pem: &str,
+) -> Result<LoadedCert, String> {
     let (key, nb, na) = parse_pem_bundle(chain_pem.as_bytes(), key_pem.as_bytes())?;
     let now = util::unix_now();
     if na <= now || nb > now + 3600 {
-        return Err(format!("refusing to store certificate for {domain}: not currently valid"));
+        return Err(format!(
+            "refusing to store certificate for {domain}: not currently valid"
+        ));
     }
     let dir = certs_dir(state_dir);
     util::ensure_dir(&dir, 0o700).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let path = bundle_path(state_dir, domain);
     if path.exists() {
         let prev = util::path_with_suffix(&path, ".prev");
-        std::fs::copy(&path, &prev).map_err(|e| format!("cannot back up previous certificate: {e}"))?;
+        std::fs::copy(&path, &prev)
+            .map_err(|e| format!("cannot back up previous certificate: {e}"))?;
     }
     let mut bundle = String::with_capacity(key_pem.len() + chain_pem.len() + 1);
     bundle.push_str(key_pem.trim_end());
     bundle.push('\n');
     bundle.push_str(chain_pem.trim_end());
     bundle.push('\n');
-    util::atomic_write(&path, bundle.as_bytes(), 0o600).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    Ok(LoadedCert { key, not_before: nb, not_after: na, source: CertSource::Acme })
+    util::atomic_write(&path, bundle.as_bytes(), 0o600)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(LoadedCert {
+        key,
+        not_before: nb,
+        not_after: na,
+        source: CertSource::Acme,
+    })
 }
 
 // ---- Runtime store + rustls resolver ----
@@ -240,13 +271,21 @@ impl CertStore {
     }
 
     pub fn all(&self) -> Vec<(String, LoadedCert)> {
-        let mut v: Vec<_> = self.certs.load().iter().map(|(d, c)| (d.clone(), c.clone())).collect();
+        let mut v: Vec<_> = self
+            .certs
+            .load()
+            .iter()
+            .map(|(d, c)| (d.clone(), c.clone()))
+            .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
 
     pub fn set_challenge(&self, domain: &str, key: Arc<CertifiedKey>) {
-        self.challenges.lock().unwrap().insert(domain.to_string(), key);
+        self.challenges
+            .lock()
+            .unwrap()
+            .insert(domain.to_string(), key);
     }
 
     pub fn clear_challenge(&self, domain: &str) {
@@ -260,7 +299,10 @@ pub struct Resolver(pub Arc<CertStore>);
 impl ResolvesServerCert for Resolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let sni = hello.server_name()?.to_ascii_lowercase();
-        let is_acme = hello.alpn().map(|mut a| a.any(|p| p == ACME_TLS_ALPN)).unwrap_or(false);
+        let is_acme = hello
+            .alpn()
+            .map(|mut a| a.any(|p| p == ACME_TLS_ALPN))
+            .unwrap_or(false);
         if is_acme {
             return self.0.challenges.lock().unwrap().get(&sni).cloned();
         }
@@ -274,7 +316,10 @@ pub mod tests {
 
     /// Self-signed test certificate valid now; returns (cert_pem, key_pem).
     pub fn self_signed(names: &[&str]) -> (String, String) {
-        let ck = rcgen::generate_simple_self_signed(names.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let ck = rcgen::generate_simple_self_signed(
+            names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap();
         (ck.cert.pem(), ck.signing_key.serialize_pem())
     }
 
@@ -301,28 +346,47 @@ pub mod tests {
     fn mismatched_key_is_rejected() {
         let (c1, _) = self_signed(&["a.example.com"]);
         let (_, k2) = self_signed(&["a.example.com"]);
-        let err = parse_pem_bundle(c1.as_bytes(), k2.as_bytes()).err().unwrap();
+        let err = parse_pem_bundle(c1.as_bytes(), k2.as_bytes())
+            .err()
+            .unwrap();
         assert!(err.contains("does not match"), "{err}");
     }
 
     #[test]
     fn store_keeps_previous_and_rejects_invalid() {
-        let dir = std::env::temp_dir().join(format!("edge-certs-{}-{}", std::process::id(), util::unix_now_millis()));
+        let dir = std::env::temp_dir().join(format!(
+            "edge-certs-{}-{}",
+            std::process::id(),
+            util::unix_now_millis()
+        ));
         let (c1, k1) = self_signed(&["a.example.com"]);
         store_bundle(&dir, "a.example.com", &k1, &c1).unwrap();
         let first = std::fs::read(bundle_path(&dir, "a.example.com")).unwrap();
         // Invalid replacement leaves the stored bundle untouched.
         let (_, k_other) = self_signed(&["a.example.com"]);
         assert!(store_bundle(&dir, "a.example.com", &k_other, &c1).is_err());
-        assert_eq!(std::fs::read(bundle_path(&dir, "a.example.com")).unwrap(), first);
+        assert_eq!(
+            std::fs::read(bundle_path(&dir, "a.example.com")).unwrap(),
+            first
+        );
         // Valid replacement keeps the previous bundle as .prev.
         let (c2, k2) = self_signed(&["a.example.com"]);
         store_bundle(&dir, "a.example.com", &k2, &c2).unwrap();
-        assert_eq!(std::fs::read(certs_dir(&dir).join("a.example.com.pem.prev")).unwrap(), first);
+        assert_eq!(
+            std::fs::read(certs_dir(&dir).join("a.example.com.pem.prev")).unwrap(),
+            first
+        );
         assert!(load_stored(&dir, "a.example.com").unwrap().is_some());
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(bundle_path(&dir, "a.example.com")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "private keys must not be world-readable");
+        let mode = std::fs::metadata(bundle_path(&dir, "a.example.com"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "private keys must not be world-readable"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -331,7 +395,15 @@ pub mod tests {
         let store = CertStore::default();
         let (c, k) = self_signed(&["*.example.com"]);
         let (key, nb, na) = parse_pem_bundle(c.as_bytes(), k.as_bytes()).unwrap();
-        store.insert("*.example.com", LoadedCert { key, not_before: nb, not_after: na, source: CertSource::Manual });
+        store.insert(
+            "*.example.com",
+            LoadedCert {
+                key,
+                not_before: nb,
+                not_after: na,
+                source: CertSource::Manual,
+            },
+        );
         assert!(store.get("api.example.com").is_some());
         assert!(store.get("example.com").is_none());
         assert!(store.get("a.b.example.com").is_none());
