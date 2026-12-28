@@ -6,12 +6,13 @@ edge [--config PATH] <command> [args]
 
 The config file is `--config PATH`, else `$EDGE_CONFIG`, else `/etc/edge/edge.toml`. Every command that changes routes:
 
-1. edits that file under a lock,
-2. validates the result (nothing is written if it's invalid),
-3. archives the previous version, then
-4. asks the running server to reload.
+1. sends the change to the management API, the same API the web UI uses,
+2. which validates it fully (nothing is written if it's invalid),
+3. writes the file atomically under a lock,
+4. archives the previous version and records the change in the audit trail,
+5. and reloads gracefully.
 
-If the server isn't running, the change is saved and the command says so.
+If the server isn't running, the CLI applies the same operation to the file directly and says so.
 
 There is one way to do each thing:
 
@@ -94,11 +95,36 @@ Shows name, URLs, target, and health (healthy/total upstreams) when the server i
 
 Changing upstreams is a graceful reload. Requests already in flight finish against the old upstream.
 
+### `edge route enable <name>` / `edge route disable <name>`
+
+A disabled route stays in the configuration but isn't served.
+
+### `edge route test <name>`
+
+Connects to each upstream now: TCP connect, then an HTTP request to the health path (or `/`), with timings. For static routes it checks that the directory is readable. Exits non-zero if any target fails.
+
 ### `edge route remove <name>`
 
 ### `edge cert list [--json]`
 
-For every certificate, shows: domain, source (`acme` or `manual`), state (`valid`, `pending`, `failed`, `expired`), expiry, and the last error with its retry time.
+For every certificate, shows:
+
+- domain and source (`acme` or `manual`)
+- state: `valid`, `pending`, `failed`, `renewal-failing` or `expired`
+- issuer and expiry
+- the last attempt and challenge type
+- for failures: the error, when it will retry, and a hint with the most likely fix
+
+### `edge cert retry <domain>`
+
+Skips the backoff and tries to obtain the certificate now.
+
+## Management UI
+
+| Command | What it does |
+|---|---|
+| `edge ui` | Prints a single-use login link (valid 10 minutes) for the web UI, plus the SSH tunnel command for remote machines. |
+| `edge ui password [--remove]` | Sets (prompting twice, no echo) or removes the UI password. Reads one line from stdin when not on a terminal. |
 
 ## Operations
 
@@ -106,10 +132,11 @@ For every certificate, shows: domain, source (`acme` or `manual`), state (`valid
 |---|---|
 | `edge status` | Running or not, version, PID, uptime, listeners, config generation, request count. |
 | `edge health` | Per route, each upstream as UP or DOWN, with the last error. |
-| `edge logs [-n N] [-f]` | The last N lines (default 50) of the server's log ring buffer. `-f` follows. Under systemd the same lines are also in `journalctl -u edge`. |
+| `edge logs [-n N] [-f] [--level L] [--category C] [--route R] [--grep TEXT]` | The last N matching events (default 50). `-f` follows (long-poll). Categories: `access`, `config`, `cert`, `health`, `system`. Under systemd the same lines are also in `journalctl -u edge`. |
 | `edge reload` | Re-read the config file. On any error the running configuration stays in place and the error is printed. |
 | `edge validate` | Full check of the config file, including that certificate and key files exist and match and that static roots exist. |
 | `edge config history` | Saved previous configurations (ID and time). |
+| `edge config audit [-n N]` | The audit trail: time, actor (`cli`, `cli-offline`, `ui:<session>`), action, outcome. |
 | `edge config rollback [ID]` | Restore a saved configuration (default: the most recent) and reload. The configuration it replaces is saved too, so a rollback can be undone. |
 | `edge upgrade [--version V \| --file PATH [--sha256 HEX]] [--no-restart]` | See [install.md](install.md#upgrades-and-rollback). |
 | `edge rollback [--no-restart]` | Swap back to the previous binary and restart. |

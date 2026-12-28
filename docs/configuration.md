@@ -62,9 +62,13 @@ upstreams = ["http://127.0.0.1:9000"]
 | `upstream_timeout_secs` | 60 | Maximum wait for upstream response headers (then 504). Bodies stream with no limit. |
 | `shutdown_timeout_secs` | 30 | On SIGTERM, how long in-flight requests get to finish. |
 | `health_interval_secs` | 10 | Active health-check interval. |
-| `release_url` | GitHub releases | Base URL used by `edge upgrade`. |
+| `release_url` | GitHub releases | Base URL used by `edge upgrade` and the UI update check. |
+| `log_level` | `info` | `debug`, `info`, `warn` or `error`. |
+| `max_connections` | 10000 | Maximum simultaneous client connections (0 = unlimited). Extra connections are closed immediately and a warning is logged. |
+| `ui_listen` | `127.0.0.1:9180` | Management UI listener. Must be a loopback address. Empty disables the UI. |
+| `ui_domain` | none | Serve the management UI on this dedicated host name over HTTPS (automatic certificate). Remote login needs a UI password. See [management-ui.md](management-ui.md). |
 
-Changes to `http_port`, `https_port`, `bind` or `state_dir` need a restart. `edge reload` says so. Everything else applies on reload.
+Changes to `http_port`, `https_port`, `bind`, `state_dir`, `max_connections` or `ui_listen` need a restart. `edge reload` says so. Everything else applies on reload.
 
 ## `[[route]]`
 
@@ -84,6 +88,7 @@ Changes to `http_port`, `https_port`, `bind` or `state_dir` need a restart. `edg
 | `cert_file`, `key_file` | PEM files for `tls = "manual"`. The chain goes in `cert_file`. |
 | `request_headers` | Table of headers set on requests sent upstream. |
 | `response_headers` | Table of headers set on responses. |
+| `disabled` | `true` keeps the route in the file but stops serving it, and stops certificate management for its domains. |
 
 **Route selection.** An exact host beats a wildcard, which beats any-host. Among those, the longest matching path prefix wins.
 

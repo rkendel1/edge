@@ -17,162 +17,132 @@ This file is the durable plan for the project. Each item is small enough to impl
 
 **Priority:** P0 is required for a credible v0.1, P1 for v0.2, and P2 is later.
 
-Architecture decisions are recorded in [docs/adr/](docs/adr/). ADR-0001 covers Rust, hyper, rustls/ring, instant-acme, a TOML file as the config authority, and a Unix-socket admin interface.
+Decisions are recorded in [docs/adr/](docs/adr/):
+
+- ADR-0001: Rust, hyper, rustls/aws-lc-rs, instant-acme; a TOML file is the config authority.
+- ADR-0002: one management API serving both the CLI and the UI, the UI security model, and the service identity.
+
+**How to verify everything locally:** `cargo test` runs 34 unit tests and 34 integration tests. The ACME tests use Pebble; set `EDGE_REQUIRE_PEBBLE=1` to fail instead of skip when it's missing. For the browser test: `node scripts/ui-smoke.mjs target/debug/edge`.
+
+**Last full run (2026-12-28):** all 68 tests pass, the browser smoke test passes, and `cargo clippy --all-targets -- -D warnings` is clean.
 
 ---
 
-## Milestone M0: foundations
+## M0: foundations
 
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-001 | P0 | Repository, Cargo project, ADR-0001, this backlog | — | done |
-| B-002 | P0 | Config model (TOML), structural validation, upstream address parsing | B-001 | done |
-| B-003 | P0 | Durable config store: flock, atomic write, history archive, rollback | B-002 | done |
-| B-004 | P0 | Certificate parsing/persistence: PEM bundle, key/cert match, validity, atomic store with `.prev` | B-001 | done |
+| B-001 | P0 | Repo, Cargo project, ADR-0001, backlog | done | This file; docs/adr/0001 |
+| B-002 | P0 | Config model, validation, upstream parsing | done | `config::tests` (8 tests) |
+| B-003 | P0 | Durable store: flock, atomic write, history, rollback | done | `config::tests::store_*`, `invalid_update_leaves_file_untouched`, `invalid_file_on_disk_is_reported_not_overwritten` |
+| B-004 | P0 | Certificate persistence: key and chain in one atomic file, `.prev`, validity and issuer parsing, key match | done | `certs::tests` (5 tests: mismatched key rejected, invalid never replaces valid, mode 0600, UTCTime and GeneralizedTime, issuer CN) |
 
-**Evidence for B-002, B-003, B-004:** 17 unit tests in `config.rs`, `certs.rs` and `util.rs` pass (`cargo test`). They cover:
+## M1: serving traffic
 
-- round-trips that omit default values
-- unknown fields being rejected
-- duplicate names and host/path pairs, auto TLS for non-public names, and mixed TLS modes for one host
-- invalid updates leaving the file byte-identical
-- a corrupt file on disk being reported and never overwritten
-- rollback that can itself be rolled back
-- a mismatched key being rejected
-- an invalid certificate never replacing a valid one
-- bundle file mode 0600
-- DER validity parsing (UTCTime and GeneralizedTime) checked against rcgen-generated certificates
-
-## Milestone M1: serving traffic (P0)
-
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-101 | P0 | `edge run`: listeners on http/https ports, hyper auto (h1+h2), graceful shutdown on SIGTERM/SIGINT | B-002 | todo |
-| B-102 | P0 | Router: host (exact and `*.` wildcard) + longest path prefix, compiled once per config | B-101 | todo |
-| B-103 | P0 | Reverse proxy: streaming bodies both ways, hop-by-hop header stripping, X-Forwarded-For/Proto/Host, strip_path, request/response header sets | B-102 | todo |
-| B-104 | P0 | WebSocket and HTTP upgrade pass-through (h1) | B-103 | todo |
-| B-105 | P0 | Multiple upstreams: round-robin, passive failure marking, retry of bodiless requests on connect failure | B-103 | todo |
-| B-106 | P0 | Active health checks (HTTP path or TCP connect), health state kept across reloads | B-105 | todo |
-| B-107 | P0 | Timeouts: connect, upstream response header, client header read; 502/504 mapping | B-103 | todo |
-| B-108 | P0 | Static files: secure path resolution (no `..`, symlink escape blocked, dotfiles hidden except `.well-known`), index.html, SPA fallback, directory listing (opt-in) | B-102 | todo |
-| B-109 | P0 | Static: ETag/Last-Modified, If-None-Match/If-Modified-Since → 304, single Range requests, Cache-Control | B-108 | todo |
-| B-110 | P0 | Static: precompressed `.br`/`.gz` sidecars + streaming on-the-fly gzip for compressible types | B-108 | todo |
-| B-111 | P0 | Hot reload (SIGHUP and admin): atomic route-table swap, in-flight connections unaffected; reject invalid config and keep the old one | B-102 | todo |
+| B-101 | P0 | Listeners, hyper auto (h1+h2), graceful shutdown | done | tests/acme.rs restart tests, tests/proxy.rs reload test |
+| B-102 | P0 | Router: exact > wildcard > any host; longest path prefix | done | `server::tests::routing_precedence`, `proxy::path_routing_and_strip_path` |
+| B-103 | P0 | Streaming proxy, hop-by-hop stripping, X-Forwarded-*, strip_path, header rules | done | `proxies_with_forwarded_headers_and_strips_hop_by_hop`; 256 MiB upload and download with peak RSS of about 17 MB |
+| B-104 | P0 | WebSocket / HTTP/1.1 upgrade tunnel | done | `websocket_round_trip` (20 messages plus a 1 MiB binary) |
+| B-105 | P0 | Round-robin, passive failure marking, retry of bodiless requests | done | `round_robin_and_failover` |
+| B-106 | P0 | Active health checks (HTTP path or TCP), state kept across reloads, immediate check after reload | done | `unknown_host_gets_404_and_health_check_path_is_used`, `management::ui_and_cli_share_state…` (health reported only after a real check) |
+| B-107 | P0 | Timeouts and 502/504 | done-weak | 502 and 504 are tested. The client header-read timeout (30 s) is configured but has no dedicated test. |
+| B-108 | P0 | Static: safe paths, index, SPA, listing | done | `blocks_traversal_dotfiles_and_symlink_escape` (10 vectors), `spa_fallback_and_directory_listing` |
+| B-109 | P0 | ETag, Last-Modified, 304, Range, Cache-Control | done | `conditional_and_range_requests` |
+| B-110 | P0 | gzip (cached, invalidated on change), precompressed sidecars, streaming for large files | done | `gzip_on_the_fly_and_precompressed`, `large_static_file_is_streamed` (300 MiB) |
+| B-111 | P0 | Hot reload; invalid config rejected, old config kept | done | `reload_does_not_drop_inflight_requests`, `invalid_reload_keeps_running_config` |
 
-**Acceptance and tests for M1.** Integration tests in `tests/` start the real binary with a temporary config on high ports and drive it with real HTTP clients. They must cover:
+## M2: HTTPS
 
-- GET/POST through the proxy
-- a 100 MB streamed upload and download while asserting that edge's RSS stays bounded (under 64 MB)
-- a WebSocket echo through the proxy
-- round-robin distribution
-- failover when one upstream is down
-- 502 when all upstreams are down
-- 504 on an upstream timeout
-- static file serving including traversal attempts (`/../`, `%2e%2e`, encoded slashes, symlink out of the root)
-- 304s and Range requests
-- gzip negotiation
-- reload while a long download is in flight (the download must complete)
-
-## Milestone M2: HTTPS (P0)
-
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-201 | P0 | TLS listener with SNI resolver backed by CertStore; ALPN h2/http1.1; handshake rejected for unknown SNI | B-101, B-004 | todo |
-| B-202 | P0 | Manual certificates (`tls = "manual"`), validated at load; reload picks up changed files | B-201 | todo |
-| B-203 | P0 | HTTP→HTTPS redirect (308) for TLS hosts on the http port; plain serving for `tls = "off"` routes | B-201 | todo |
-| B-204 | P0 | ACME account creation and persistence (`acme/account.json`, 0600); custom root for test CAs | B-201 | todo |
-| B-205 | P0 | HTTP-01 challenge responder on the http port | B-204 | todo |
-| B-206 | P0 | TLS-ALPN-01 challenge certs through the resolver (`acme-tls/1`) | B-204 | todo |
-| B-207 | P0 | Issuance flow: order → challenge → finalize with our own key/CSR → validate → atomic store → hot-insert | B-205, B-206 | todo |
-| B-208 | P0 | Renewal: check every `cert_check_interval_secs`, renew within `renew_before_days`; old cert keeps serving until the new one is stored | B-207 | todo |
-| B-209 | P0 | Failure recovery: persisted per-domain status (`<domain>.json`), exponential backoff (1m → 12h cap), at least 1h after `rateLimited` problems, honor Retry-After, alternate challenge type in `auto` mode, resume after restart | B-207 | todo |
+| B-201 | P0 | SNI resolver, h2 ALPN, unknown SNI refused | done | `tls::manual_certificate_sni_alpn_and_redirect` |
+| B-202 | P0 | Manual certificates, hot-swapped on reload | done | `reload_picks_up_replaced_certificate_and_rejects_broken_one` |
+| B-203 | P0 | HTTP→HTTPS 308 redirect; plain-HTTP routes | done | tls and acme tests |
+| B-204 | P0 | ACME account persisted (0600); custom CA root | done | `acme::http01_issuance_persists_across_restart` |
+| B-205 | P0 | HTTP-01 | done | same test (against Pebble) |
+| B-206 | P0 | TLS-ALPN-01 | done | `tls_alpn01_issuance` (against Pebble) |
+| B-207 | P0 | Issuance → validate → atomic store → hot insert | done | Pebble tests; reused after graceful and kill -9 restarts |
+| B-208 | P0 | Renewal while serving | done | `renewal_replaces_certificate_while_serving` (no failed requests during the swap) |
+| B-209 | P0 | Persisted backoff, rate-limit floor, challenge alternation | done-weak | Backoff persistence across restart is tested against Pebble. Classifying `rateLimited` errors is code-reviewed only, because Pebble doesn't produce them. **Retry-After is not parsed**: a rate-limit error waits at least 1 h instead. |
+| B-210 | P0 | Real Let's Encrypt staging run | partial | `scripts/acme-staging-test.sh` is written and syntax-checked. **It has never been run**, because this needs a public host with DNS and open ports 80/443. Next step: run it on a VPS and record the output here. |
 
-**Acceptance and tests for M2.** Integration tests against **Pebble** (the ACME test server maintained by Let's Encrypt, run locally with `pebble-challtestsrv` as DNS). They must cover:
+## M3: CLI and administration
 
-- issuance via HTTP-01
-- issuance via TLS-ALPN-01
-- a certificate that persists across a restart (no reissue)
-- forced renewal producing a new serial while serving continues
-- failure backoff recorded to disk and honored after a restart
-- an invalid certificate never replacing a valid one
-
-Tests skip with an explicit message if the `pebble` binaries are missing; CI installs them.
-
-**Real Let's Encrypt staging** needs a public DNS name and reachable ports 80/443, so it can't run in a sandbox. `scripts/acme-staging-test.sh` (B-210) runs it on a real VPS and records the result here.
-
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-210 | P0 | `scripts/acme-staging-test.sh` + one recorded run on a real host | B-207 | todo |
+| B-301 | P0 | CLI parser, `--config`, `EDGE_CONFIG` | done | tests/cli.rs |
+| B-302 | P0 | `expose` (port, host:port, URL, directory) | done | `expose_update_remove_with_running_server`, `static_expose_and_cli_without_running_server` |
+| B-303 | P0 | `route list`, `update`, `remove`, `enable`, `disable`, `test` | done | tests/cli.rs, tests/management.rs |
+| B-304 | P0 | `validate`, `config history`, `config rollback`, `config audit` | done | tests/cli.rs, tests/management.rs |
+| B-305 | P0 | Admin Unix socket (0600) serving the `/api` router | done | `admin_interface_is_local_only` (mode 0600; only the configured TCP ports listen; UI on 127.0.0.1) |
+| B-306 | P0 | `status`, `health`, `cert list`, `cert retry`, `logs` (filters, follow), `reload` | done | tests/cli.rs, tests/acme.rs (diagnostic hint asserted) |
+| B-307 | P0 | Mutations go through the API when running, through the same `manage.rs` ops when stopped | done | `static_expose_and_cli_without_running_server`, parity tests |
+| B-308 | P0 | Structured event log: levels, categories, per-route filter, long-poll | done | `log::tests::filtering`, management log tests |
 
-## Milestone M3: CLI and administration (P0)
+## M4: install, upgrade, operations
 
-The final CLI contract is documented in `docs/cli.md`. It has one way to do each thing.
-
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-301 | P0 | CLI skeleton (no clap: a hand-written parser to save binary size; revisit if UX suffers), global `--config` and `EDGE_CONFIG` | B-003 | todo |
-| B-302 | P0 | `edge expose <name> <port\|host:port\|url\|dir> [--domain D]... [--path P] [--no-tls]` | B-301 | todo |
-| B-303 | P0 | `edge route list`, `edge route update <name> [...]`, `edge route remove <name>` | B-301 | todo |
-| B-304 | P0 | `edge validate`, `edge config history`, `edge config rollback [ID]` | B-301 | todo |
-| B-305 | P0 | Admin Unix socket (0600): `/status`, `/health`, `/certs`, `/logs`, `/reload` | B-111 | todo |
-| B-306 | P0 | `edge status`, `edge health`, `edge cert list`, `edge logs [-f] [-n N]`, `edge reload` | B-305 | todo |
-| B-307 | P0 | CLI mutations reload the running daemon automatically and report the result; if the daemon is down, the config is still saved and that is said explicitly | B-302, B-305 | todo |
-| B-308 | P0 | In-memory log ring buffer + stderr logging (journald under systemd); optional access log | B-101 | todo |
+| B-401 | P0 | `edge install`: binary, config (never overwritten), hardened units, `edge` user, ownership | done-weak | `install_into_root_is_idempotent_and_preserves_config` covers file layout, unit contents and config preservation (`--root` mode). **Not run on a real systemd host:** user creation, chown, `systemctl enable --now`, and the unit hardening actually working. Next: VM test (B-410). |
+| B-402 | P0 | `edge upgrade`: SHA-256 check, self-check, `.prev` kept, restart, auto-rollback | done-weak | `upgrade_verifies_and_rollback_restores` covers a checksum mismatch, a broken binary, a good upgrade, and byte-identical `.prev`. **Not tested:** download from a release server (no release exists yet; redirects are handled in code), and restart with health-check-driven auto-rollback under systemd. |
+| B-403 | P0 | `edge rollback` | done-weak | Swap tested, including rolling back the rollback. systemd restart not tested. |
+| B-404 | P0 | `edge version` with commit and platform | done | `version_and_help` |
+| B-405 | P0 | Process restart: config and certificates intact | done | `http01_issuance_persists_across_restart` (graceful and kill -9) |
+| B-406 | P1 | `max_connections` limit | done-weak | Implemented with a semaphore at accept time. No test saturates it. |
+| B-410 | P0 | Real-systemd install, upgrade and rollback test in a VM | todo | Needs a VM or a systemd container. Not possible in the build sandbox. |
 
-**Tests for M3:**
+## M5: distribution
 
-- CLI integration tests: expose → list → update → remove against a temp config, with the running daemon picking up each change
-- an invalid mutation is rejected with the file unchanged
-- the admin socket file mode is 0600
-- the admin interface isn't bound on any TCP port (verified via `/proc/net/tcp`)
-
-## Milestone M4: install, upgrade, operations (P0)
-
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-401 | P0 | `edge install [--email E]`: copy the binary to `/usr/local/bin`, create `/etc/edge/edge.toml` only if missing, write a hardened systemd unit (DynamicUser, StateDirectory, CAP_NET_BIND_SERVICE), enable and start; `--root DIR` for testing | B-301 | todo |
-| B-402 | P0 | `edge upgrade [--version V \| --file PATH]`: download and verify SHA-256 against SHA256SUMS, run a sanity check on the new binary, keep the previous binary, atomically replace, restart, health-check, auto-rollback on failure | B-401 | todo |
-| B-403 | P0 | `edge rollback`: restore the previous binary and restart | B-402 | todo |
-| B-404 | P0 | `edge version` with build metadata (version, git commit, target) | B-301 | todo |
+| B-501 | P0 | Static musl builds for x86_64 and aarch64 (cargo-zigbuild) | done-weak | Both built in this environment: x86_64 is 7.5 MB, aarch64 is 6.0 MB, both `statically linked` per `file`. The aarch64 binary **hasn't been executed** here (no ARM host or qemu). |
+| B-502 | P0 | `scripts/release.sh` (both targets, tarballs, SHA256SUMS) | done-weak | The script is written. Its build commands are the ones run manually here, but the script hasn't been run end to end. |
+| B-503 | P0 | CI workflow (fmt, clippy -D warnings, tests with Pebble required, browser test, cross builds, macOS) and tag-triggered release workflow | done-weak | Workflows are written. They haven't run on GitHub yet; check the first PR run. |
+| B-504 | P0 | `install.sh` (arch detection, checksum, `edge install`) | done-weak | Syntax only. There's no published release to install from yet. |
+| B-505 | P1 | Optional FROM-scratch Docker image | done-weak | `dist/Dockerfile` is written but not built (no Docker daemon available here). |
+| B-506 | P1 | macOS builds | done-weak | CI job written (build and unit tests), not yet run. Linux-only features (`/proc` metrics, systemd) report as unavailable. |
+| B-507 | P1 | Reproducible builds (two clean builds have the same SHA-256) | done-weak | Identical on the same host (see "Reproducibility" below). Cross-machine reproducibility is untested. |
+| B-508 | P1 | Signed releases (minisign or Sigstore), verified by `edge upgrade` | todo | SHA-256 from the same origin detects corruption, not a compromised release host. |
+| B-509 | P0 | First tagged release v0.1.0 | todo | **Needs the owner's go-ahead:** it publishes artifacts. |
 
-**Tests for M4:**
+## M6: benchmarks
 
-- install into a temp root: files, permissions, and that an existing config is not overwritten
-- upgrade from a local file plus a local HTTP release server
-- a checksum mismatch is rejected
-- a broken new binary is rejected with the old binary untouched
-- rollback restores the byte-identical previous binary
-- a process restart test: kill -9, restart, and certificates and config intact
-
-A real systemd test requires a VM. The unit is checked with `systemd-analyze verify` where available.
-
-## Milestone M5: distribution (P0)
-
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-501 | P0 | Static musl builds for x86_64 and aarch64 via cargo-zigbuild; reproducible flags (`--locked`, `SOURCE_DATE_EPOCH`, `--remap-path-prefix`) | B-101 | todo |
-| B-502 | P0 | `scripts/release.sh`: build all targets, SHA256SUMS, tarballs | B-501 | todo |
-| B-503 | P0 | GitHub Actions: test on push and PR; release workflow on tag | B-502 | todo |
-| B-504 | P0 | `install.sh`: detect arch, download, verify checksum, install, run `edge install` | B-502 | todo |
-| B-505 | P1 | Minimal Docker image (FROM scratch + static binary), optional | B-501 | todo |
-| B-506 | P1 | macOS builds (aarch64/x86_64): built in CI on macOS runners; systemd-specific commands report as unsupported there | B-503 | todo |
-| B-507 | P1 | Reproducibility check: two clean builds produce the same SHA-256 | B-501 | todo |
-| B-508 | P1 | Release signing (minisign or Sigstore) so `edge upgrade` verifies authenticity, not just integrity | B-502 | todo |
+| B-601 | P0 | `bench/run.sh`: reproducible Caddy-vs-edge comparison | done | Pinned CPUs, same upstream, equivalent configs (gzip on both), fails fast on a startup error |
+| B-602 | P0 | Workloads: static, proxy, 2 upstreams, 1,000 connections, HTTPS h2, TLS handshakes, 1 GiB streaming, idle, startup | done | `bench/results/20261228-0250.md`, summarized in `docs/benchmarks.md` |
+| B-603 | P1 | Targets from the baseline | done | Measured, so these are targets to keep from now on, checked against Caddy 2.10.2: binary ≤ 20% of Caddy's (now 17%); idle RSS ≤ 20% (now 14%); proxy throughput ≥ 2× (now 2.9×); TLS handshake rate ≥ 1× (now 1.09×); streaming RSS stays flat (6 MB for 1 GiB). |
+| B-604 | P1 | Not yet measured: WebSocket throughput, multi-hour soak, ARM64 performance | todo | |
 
-## Milestone M6: benchmarks (P0 for the baseline, P1 for targets)
+## M7: documentation
 
-| ID | P | Item | Deps | Status |
+| ID | P | Item | Status |
+|---|---|---|---|
+| B-701 | P0 | README with quick start | done |
+| B-702 | P0 | docs: install, configuration, CLI, management UI, operations, security, architecture, benchmarks | done (describes implemented behavior only, with limitations stated) |
+
+## M8: management API and web UI (core feature, ADR-0002)
+
+| ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
-| B-601 | P0 | `bench/run.sh`: Caddy vs edge, equivalent configs, oha load generator, pinned versions; records binary size, idle RSS/CPU, startup time, RPS, p50/p95/p99 | M1 | todo |
-| B-602 | P0 | Workloads: static small file, reverse proxy (h1), HTTPS reverse proxy (h2), WebSocket echo, 2 upstreams, high concurrency (1000 connections), large streaming transfer with RSS sampling | B-601 | todo |
-| B-603 | P1 | Set targets from the baseline (initial hypothesis, to be confirmed: binary ≤ 25% of Caddy's size, idle RSS ≤ 25% of Caddy's, throughput ≥ Caddy's) | B-602 | todo |
+| B-801 | P0 | `manage.rs` shared ops (validated, atomic, audited) and the `/api` router used by both CLI and UI | done | `manage::tests` (4), tests/management.rs |
+| B-802 | P0 | Auth: one-time login links (`edge ui`), PBKDF2 password (`edge ui password`), sessions, CSRF, Origin and Host checks, lockout, CSP | done | `ui_is_served_and_requires_authentication`, `csrf_and_origin_are_enforced`, `password_login_lockout_settings_and_system`, `ui::tests` |
+| B-803 | P0 | Screens: Overview, Routes (add, edit, enable/disable, remove, test, logs), Certificates, Logs (live, filters), Settings (form, editor, history, audit), System | done | `scripts/ui-smoke.mjs` drives every screen in Chromium and checks each change with the CLI, with zero console or CSP errors; also checked visually on desktop and mobile |
+| B-804 | P0 | Remote access only via `ui_domain` (HTTPS, ACME) with a password; loopback-only `ui_listen` | done | `acme::remote_ui_requires_https_domain_and_password`, `manage::tests::settings_validation…` |
+| B-805 | P0 | Audit trail (actor, action, outcome) in CLI and UI | done | management tests, smoke test |
+| B-806 | P0 | Real runtime state: CPU and memory from `/proc`, connections, health only after real checks | done | `overview_reports_real_state` |
+| B-807 | P1 | UI-triggered upgrade and rollback via a root systemd path unit | partial | The request file, the refusal without the helper (409 with hint), and `edge upgrade --from-request` are implemented. **The systemd trigger hasn't been exercised on a real host** (B-410). |
+| B-808 | P1 | Update check (`<release_url>/latest` redirect) | done-weak | Version comparison is unit-tested. There's no published release to check against yet. |
+| B-809 | P1 | Route-specific logs beyond access lines | done-weak | Filtering covers entries tagged with the route and messages that mention its upstreams, domains or root. That heuristic can include unrelated lines that mention the same upstream. |
 
-## Milestone M7: documentation (P0)
+## Reproducibility (B-507)
 
-| ID | P | Item | Deps | Status |
-|---|---|---|---|---|
-| B-701 | P0 | README with a quick start (install → expose → HTTPS in three commands) | M3, M4 | todo |
-| B-702 | P0 | docs/: installation, configuration reference, CLI reference, HTTPS, reverse proxy, static, operations, security, troubleshooting, upgrades, architecture, benchmarks; only implemented behavior | all | todo |
+Two clean `cargo zigbuild --locked --release --target x86_64-unknown-linux-musl` builds of the same commit, in separate target directories, with the `release.sh` flags (`SOURCE_DATE_EPOCH`, `--remap-path-prefix`):
+
+- Result (2026-12-28): **both builds are byte-identical**, SHA-256 `5907e04e6799957741024018bd69a412286220afd7d15ea910503c4c6e787b85`.
+- Limitation: same machine and same toolchain (Rust 1.100.1, zig from the `ziglang` pip package). Reproducing across machines hasn't been tested; a pinned toolchain in CI is the next step.
 
 ---
 
@@ -180,25 +150,36 @@ A real systemd test requires a VM. The unit is checked with `systemd-analyze ver
 
 | ID | Item | Why deferred |
 |---|---|---|
-| D-01 | HTTP/3 (QUIC) | Adds quinn/h3 and substantial binary size. HTTP/2 covers the target workloads. Revisit after benchmarks. |
-| D-02 | DNS-01 challenge / wildcard ACME certs | Requires a DNS provider API per vendor, which means plugin-like surface area. Manual wildcard certificates are supported. |
-| D-03 | Remote admin API (TCP + token auth) | The local Unix socket plus SSH covers the need with no new attack surface. |
-| D-04 | Zero-downtime *binary* upgrade (socket handoff) | Config reloads are already zero-downtime. A binary restart drains gracefully but briefly stops accepting. Socket handoff adds complexity; revisit if users need it. |
-| D-05 | Auto domains via sslip.io-style DNS for domain-less `expose` | Depends on a third-party DNS service and shared rate limits. |
-| D-06 | On-the-fly compression of proxied responses | Most app frameworks compress themselves; adds CPU and buffering risk. |
-| D-07 | OCSP stapling | Let's Encrypt ended OCSP in 2025. Low value. |
-| D-08 | ACME profiles / short-lived certs, ARI-driven renewal timing | Supported by instant-acme; add once basic renewal is proven. |
-| D-09 | Brotli on-the-fly | Precompressed `.br` files are served; an on-the-fly encoder adds size. |
+| D-01 | HTTP/3 (QUIC) | Adds quinn/h3 and substantial binary size. HTTP/2 covers the target workloads. Revisit after real-world use. |
+| D-02 | DNS-01 / wildcard ACME | Needs a DNS provider API per vendor, which means plugin-like surface area. Manual wildcard certificates are supported. |
+| D-04 | Zero-downtime *binary* upgrade (socket handoff) | Config reloads are already zero-downtime. A binary restart drains gracefully but briefly refuses new connections. |
+| D-05 | Automatic domains (sslip.io-style) for domain-less `expose` | Depends on a third-party DNS service and shared rate limits. |
+| D-06 | Compressing proxied responses | Most apps compress themselves. It adds CPU and buffering risk. |
+| D-07 | OCSP stapling | Let's Encrypt ended OCSP in 2025. |
+| D-08 | ARI-driven renewal timing, ACME profiles | instant-acme supports them; add once fixed-window renewal is proven in production. |
+| D-09 | Brotli on the fly | Precompressed `.br` files are served; an on-the-fly encoder adds size. |
+| D-10 | Fast path for incompressible data in on-the-fly gzip | Caddy's compressor detects incompressible input quickly; edge's doesn't. It only matters for odd content types marked compressible. |
+| D-11 | Remote admin over plain TCP with tokens | Replaced by the loopback UI plus SSH tunnel, or `ui_domain` with HTTPS and a password. No unauthenticated or plaintext path is planned. |
 
 ## Intentionally unsupported
 
-Plugin ecosystem, cloud control plane, hosted SaaS, web dashboard, Kubernetes orchestration, a proprietary CA, and dependencies on any specific application platform.
+Plugin ecosystem, cloud control plane, hosted SaaS, Kubernetes orchestration, a proprietary CA, and dependencies on any specific application platform. The management UI is deliberately not a dashboard product: no charts, no multi-server management.
 
-## Known limitations (kept current)
+## Known limitations (current)
 
-- Listener port or bind changes need a restart, not a reload. Reload reports this.
-- When a host has no certificate yet (first issuance pending), HTTPS handshakes for it fail until issuance completes. The HTTP redirect is still served.
+- **Restart-only settings.** Changing listener ports, `bind`, `state_dir`, `max_connections` or `ui_listen` needs a restart; the CLI and UI say so.
+- **First issuance.** While a host's first certificate is pending, HTTPS handshakes for it fail; the HTTP redirect still works.
+- **Sessions.** UI sessions are in memory, so a restart logs everyone out.
+- **Logs.** The log ring holds 5,000 events in memory. journald has the full history under systemd.
+- **Metrics.** CPU and memory metrics are Linux-only (`/proc`).
+- **Upgrade helper path.** It watches `/var/lib/edge/upgrade-request.json`. A custom `state_dir` breaks UI-triggered upgrades.
+- **Validation scope.** Each config change is validated against the whole file. If an unrelated route's static root was deleted, changes are refused until it's fixed (the error names the route).
 
-## Next task
+## Next tasks (in order)
 
-**B-101**: `edge run` with listeners and graceful shutdown. Then B-102, B-103 and onward through M1.
+1. **B-509:** first tagged release, v0.1.0. This needs the owner's go-ahead because it publishes artifacts. It unblocks verifying B-504, B-808 and B-402's download path.
+2. **B-410:** real systemd VM test of install, upgrade, rollback, the UI upgrade helper (B-807) and the unit hardening.
+3. **B-210:** Let's Encrypt staging run on a public VPS (`scripts/acme-staging-test.sh`).
+4. **B-503:** confirm the CI run on GitHub is green and fix anything platform-specific (macOS).
+5. **B-508:** signed releases.
+6. **B-604:** soak test, WebSocket throughput, ARM64 benchmark.
