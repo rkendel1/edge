@@ -98,11 +98,11 @@ Decisions are recorded in [docs/adr/](docs/adr/):
 | ID | P | Item | Status | Evidence |
 |---|---|---|---|---|
 | B-501 | P0 | Static musl builds for x86_64 and aarch64 (cargo-zigbuild) | done-weak | Both built in this environment: x86_64 is 7.5 MB, aarch64 is 6.0 MB, both `statically linked` per `file`. The aarch64 binary **hasn't been executed** here (no ARM host or qemu). |
-| B-502 | P0 | `scripts/release.sh` (both targets, tarballs, SHA256SUMS) | done-weak | The script is written. Its build commands are the ones run manually here, but the script hasn't been run end to end. |
-| B-503 | P0 | CI workflow (fmt, clippy -D warnings, tests with Pebble required, browser test, cross builds, macOS) and tag-triggered release workflow | done-weak | Workflows are written. They haven't run on GitHub yet; check the first PR run. |
+| B-502 | P0 | `scripts/release.sh` (both targets, tarballs, SHA256SUMS) | done | Ran end to end in GitHub Actions (`cross` job, run 52213147609, success): both static binaries, tarballs and SHA256SUMS produced; x86_64 binary executed. |
+| B-503 | P0 | CI workflow (fmt, clippy -D warnings, tests with Pebble required, browser test, cross builds, macOS) and tag-triggered release workflow | done-weak | The CI workflow is green on PR rkendel1/edge#1 (run 52213147609: test, cross, macos and ui jobs all succeed). The **release workflow** (on tag) hasn't run yet (B-509). |
 | B-504 | P0 | `install.sh` (arch detection, checksum, `edge install`) | done-weak | Syntax only. There's no published release to install from yet. |
 | B-505 | P1 | Optional FROM-scratch Docker image | done-weak | `dist/Dockerfile` is written but not built (no Docker daemon available here). |
-| B-506 | P1 | macOS builds | done-weak | CI job written (build and unit tests), not yet run. Linux-only features (`/proc` metrics, systemd) report as unavailable. |
+| B-506 | P1 | macOS builds | done-weak | Builds and passes unit tests on GitHub's macOS runner (run 52213147609). Integration tests aren't run on macOS. Linux-only features (`/proc` metrics, systemd) report as unavailable. No macOS binaries are published yet. |
 | B-507 | P1 | Reproducible builds (two clean builds have the same SHA-256) | done-weak | Identical on the same host (see "Reproducibility" below). Cross-machine reproducibility is untested. |
 | B-508 | P1 | Signed releases (minisign or Sigstore), verified by `edge upgrade` | todo | SHA-256 from the same origin detects corruption, not a compromised release host. |
 | B-509 | P0 | First tagged release v0.1.0 | todo | **Needs the owner's go-ahead:** it publishes artifacts. |
@@ -180,6 +180,5 @@ Plugin ecosystem, cloud control plane, hosted SaaS, Kubernetes orchestration, a 
 1. **B-509:** first tagged release, v0.1.0. This needs the owner's go-ahead because it publishes artifacts. It unblocks verifying B-504, B-808 and B-402's download path.
 2. **B-410:** real systemd VM test of install, upgrade, rollback, the UI upgrade helper (B-807) and the unit hardening.
 3. **B-210:** Let's Encrypt staging run on a public VPS (`scripts/acme-staging-test.sh`).
-4. **B-503:** confirm the CI run on GitHub is green and fix anything platform-specific (macOS).
-5. **B-508:** signed releases.
-6. **B-604:** soak test, WebSocket throughput, ARM64 benchmark.
+4. **B-508:** signed releases.
+5. **B-604:** soak test, WebSocket throughput, ARM64 benchmark.
