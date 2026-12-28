@@ -46,7 +46,7 @@ scripts/release.sh dist/out && scripts/rc-verify.sh dist/out <version> [old-edge
 
 With the `REQUIRE` flags, missing Pebble, Resolver or root fails the tests instead of skipping them.
 
-**Last full run (2026-12-28, 0.2.0-rc.3):** 102 tests pass (40 unit, 62 integration, as root with Pebble and a real Resolver 0.4.3). Both browser tests pass, `cargo clippy --all-targets -- -D warnings` is clean, `cargo audit` is clean, and `rc-verify` passes.
+**Last full run (2026-12-28, 0.2.0-rc.3):** 103 tests pass (40 unit, 63 integration, as root with Pebble and a real Resolver 0.4.3). Both browser tests pass, `cargo clippy --all-targets -- -D warnings` is clean, `cargo audit` is clean, and `rc-verify` passes.
 
 ---
 
