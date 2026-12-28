@@ -62,13 +62,25 @@ upstreams = ["http://127.0.0.1:9000"]
 | `upstream_timeout_secs` | 60 | Maximum wait for upstream response headers (then 504). Bodies stream with no limit. |
 | `shutdown_timeout_secs` | 30 | On SIGTERM, how long in-flight requests get to finish. |
 | `health_interval_secs` | 10 | Active health-check interval. |
-| `release_url` | GitHub releases | Base URL used by `edge upgrade` and the UI update check. |
+| `release_url` | — | **Ignored since 0.2** (kept so 0.1 configs load; `edge doctor` warns). Upgrades run as root and must not trust this file, which the service user and the UI can edit. For a release mirror, set `EDGE_RELEASE_URL` in the root-owned service environment: `sudo systemctl edit edge-upgrade.service`, then `[Service]` / `Environment=EDGE_RELEASE_URL=https://mirror.example.com/edge/releases`. |
 | `log_level` | `info` | `debug`, `info`, `warn` or `error`. |
 | `max_connections` | 10000 | Maximum simultaneous client connections (0 = unlimited). Extra connections are closed immediately and a warning is logged. |
 | `ui_listen` | `127.0.0.1:9180` | Management UI listener. Must be a loopback address. Empty disables the UI. |
 | `ui_domain` | none | Serve the management UI on this dedicated host name over HTTPS (automatic certificate). Remote login needs a UI password. See [management-ui.md](management-ui.md). |
 
 Changes to `http_port`, `https_port`, `bind`, `state_dir`, `max_connections` or `ui_listen` need a restart. `edge reload` says so. Everything else applies on reload.
+
+## `[resolver]` (optional)
+
+Connects the Variables feature to an @appport/resolver instance. Omit it and nothing about Resolver runs. See [variables.md](variables.md).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `url` | required | Resolver origin, such as `https://resolver.internal:4300` |
+| `api_key_file` | required | File containing Edge's Resolver API key (mode 0600, owned by the `edge` user). The key itself never goes in this file. A missing or unreadable file is reported as integration health, not as a startup error. |
+| `environments` | `["dev", "staging", "prod"]` | Environments shown side by side, each a reference namespace (`ref://<env>/…`) |
+| `vars_prefix` | `vars` | Mappings live at `ref://<env>/<vars_prefix>/<application>` |
+| `timeout_secs` | 10 | Per-call timeout (1–120) |
 
 ## `[[route]]`
 

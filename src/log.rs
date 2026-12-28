@@ -119,12 +119,11 @@ impl Filter {
                 return false;
             }
         }
-        if let Some(t) = &self.text {
-            if !e.msg.to_ascii_lowercase().contains(&t.to_ascii_lowercase())
-                && !e.route.as_deref().is_some_and(|r| r.contains(t.as_str()))
-            {
-                return false;
-            }
+        if let Some(t) = &self.text
+            && !e.msg.to_ascii_lowercase().contains(&t.to_ascii_lowercase())
+            && !e.route.as_deref().is_some_and(|r| r.contains(t.as_str()))
+        {
+            return false;
         }
         true
     }

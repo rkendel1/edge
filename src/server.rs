@@ -83,10 +83,13 @@ pub struct Runtime {
     pub routes: Vec<CompiledRoute>,
     pub generation: u64,
     pub loaded_at: u64,
+    /// Present only when [resolver] is configured (ADR-0003). Building it makes no network calls.
+    pub resolver: Option<Arc<crate::resolver::ResolverClient>>,
 }
 
 impl Runtime {
     fn build(config: Config, registry: &UpstreamRegistry, generation: u64) -> Runtime {
+        let forbidden = std::sync::Arc::new(config.secret_paths());
         let routes = config
             .routes
             .iter()
@@ -104,7 +107,9 @@ impl Runtime {
                         .collect()
                 };
                 let handler = if r.is_static() {
-                    Handler::Static(StaticSite::new(&r.root, r.spa, r.browse, &r.cache_control))
+                    let mut site = StaticSite::new(&r.root, r.spa, r.browse, &r.cache_control);
+                    site.forbidden = forbidden.clone();
+                    Handler::Static(site)
                 } else {
                     let ups = r
                         .upstreams
@@ -123,11 +128,16 @@ impl Runtime {
                 }
             })
             .collect();
+        let resolver = config
+            .resolver
+            .as_ref()
+            .map(|r| Arc::new(crate::resolver::ResolverClient::new(r)));
         Runtime {
             config,
             routes,
             generation,
             loaded_at: crate::util::unix_now(),
+            resolver,
         }
     }
 
@@ -174,6 +184,8 @@ pub struct App {
     pub health_wake: tokio::sync::Notify,
     pub cert_status: Mutex<HashMap<String, crate::acme::DomainStatus>>,
     pub requests: AtomicU64,
+    /// (last successful load/reload, last failed reload: (time, error)).
+    pub last_reload: Mutex<(u64, Option<(u64, String)>)>,
     pub listen: (SocketAddr, SocketAddr),
     pub ui_addr: Option<SocketAddr>,
     pub ui: crate::ui::UiState,
@@ -200,11 +212,16 @@ async fn metrics_loop(app: Arc<App>) {
         Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
     };
     let mut last = (ticks(), std::time::Instant::now());
+    let mut first = true;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // First sample immediately (memory is exact; CPU needs an interval, so it starts as None).
+        if !first {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         let t = ticks();
         let now = std::time::Instant::now();
         let cpu = match (last.0, t) {
+            _ if first => None,
             (Some(a), Some(b)) => Some(
                 (b.saturating_sub(a)) as f64 / hz / now.duration_since(last.1).as_secs_f64()
                     * 100.0,
@@ -228,6 +245,7 @@ async fn metrics_loop(app: Arc<App>) {
             threads: field("Threads:"),
             open_fds: fds,
         };
+        first = false;
     }
 }
 
@@ -278,7 +296,18 @@ impl App {
 
     /// Re-read the config file and atomically swap it in. On any error the
     /// running configuration stays in place.
+    /// Re-read the config file and swap it in; records the outcome for diagnostics.
     pub async fn reload(&self) -> Result<String, String> {
+        let r = self.reload_inner().await;
+        let mut lr = self.last_reload.lock().unwrap();
+        match &r {
+            Ok(_) => lr.0 = crate::util::unix_now(),
+            Err(e) => lr.1 = Some((crate::util::unix_now(), e.clone())),
+        }
+        r
+    }
+
+    async fn reload_inner(&self) -> Result<String, String> {
         let _g = self.reload_lock.lock().await;
         let cfg = self.store.load()?;
         cfg.validate_deep()
@@ -365,21 +394,20 @@ async fn handle(
     let method = req.method().clone();
     let access_log = rt.config.server.access_log;
 
-    if !is_tls {
-        if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-            if let Some(ka) = app.http01.lock().unwrap().get(token).cloned() {
-                crate::ev!(
-                    Info,
-                    "cert",
-                    None,
-                    "answered ACME HTTP-01 challenge for {host}"
-                );
-                return Response::builder()
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(full(ka))
-                    .expect("valid response");
-            }
-        }
+    if !is_tls
+        && let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+        && let Some(ka) = app.http01.lock().unwrap().get(token).cloned()
+    {
+        crate::ev!(
+            Info,
+            "cert",
+            None,
+            "answered ACME HTTP-01 challenge for {host}"
+        );
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(full(ka))
+            .expect("valid response");
     }
 
     if !rt.config.server.ui_domain.is_empty() && host == rt.config.server.ui_domain {
@@ -510,6 +538,7 @@ fn tls_config(certs: Arc<CertStore>) -> Arc<rustls::ServerConfig> {
 
 pub async fn run(config_path: PathBuf) -> Result<(), String> {
     let store = ConfigStore::new(&config_path);
+    crate::config::remember_history_secrets(&store);
     if !store.exists() {
         warn!(
             "{} does not exist; starting with no routes (use `edge expose` to add one)",
@@ -578,6 +607,7 @@ pub async fn run(config_path: PathBuf) -> Result<(), String> {
         health_wake: tokio::sync::Notify::new(),
         cert_status: Mutex::new(HashMap::new()),
         requests: AtomicU64::new(0),
+        last_reload: Mutex::new((crate::util::unix_now(), None)),
         listen: (http_addr, https_addr),
         ui_addr,
         ui: crate::ui::UiState::default(),

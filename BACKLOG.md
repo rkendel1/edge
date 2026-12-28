@@ -22,9 +22,31 @@ Decisions are recorded in [docs/adr/](docs/adr/):
 - ADR-0001: Rust, hyper, rustls/aws-lc-rs, instant-acme; a TOML file is the config authority.
 - ADR-0002: one management API serving both the CLI and the UI, the UI security model, and the service identity.
 
-**How to verify everything locally:** `cargo test` runs 34 unit tests and 34 integration tests. The ACME tests use Pebble; set `EDGE_REQUIRE_PEBBLE=1` to fail instead of skip when it's missing. For the browser test: `node scripts/ui-smoke.mjs target/debug/edge`.
+**How to verify everything locally:**
 
-**Last full run (2026-12-28):** all 68 tests pass, the browser smoke test passes, and `cargo clippy --all-targets -- -D warnings` is clean.
+```bash
+RESOLVER_BIN=/path/to/resolver EDGE_REQUIRE_RESOLVER=1 EDGE_REQUIRE_PEBBLE=1 cargo test
+```
+
+```bash
+sudo env "PATH=$PATH" EDGE_REQUIRE_ROOT=1 cargo test --test root_hardening
+```
+
+```bash
+node scripts/ui-smoke.mjs
+```
+
+```bash
+RESOLVER_BIN=/path/to/resolver node scripts/ui-vars-smoke.mjs
+```
+
+```bash
+scripts/release.sh dist/out && scripts/rc-verify.sh dist/out <version> [old-edge-binary]
+```
+
+With the `REQUIRE` flags, missing Pebble, Resolver or root fails the tests instead of skipping them.
+
+**Last full run (2026-12-28, 0.2.0-rc.3):** 103 tests pass (40 unit, 63 integration, as root with Pebble and a real Resolver 0.4.3). Both browser tests pass, `cargo clippy --all-targets -- -D warnings` is clean, `cargo audit` is clean, and `rc-verify` passes.
 
 ---
 
@@ -104,7 +126,7 @@ Decisions are recorded in [docs/adr/](docs/adr/):
 | B-505 | P1 | Optional FROM-scratch Docker image | done-weak | `dist/Dockerfile` is written but not built (no Docker daemon available here). |
 | B-506 | P1 | macOS builds | done-weak | Builds and passes unit tests on GitHub's macOS runner (run 52213147609). Integration tests aren't run on macOS. Linux-only features (`/proc` metrics, systemd) report as unavailable. No macOS binaries are published yet. |
 | B-507 | P1 | Reproducible builds (two clean builds have the same SHA-256) | done-weak | Identical on the same host (see "Reproducibility" below). Cross-machine reproducibility is untested. |
-| B-508 | P1 | Signed releases (minisign or Sigstore), verified by `edge upgrade` | todo | SHA-256 from the same origin detects corruption, not a compromised release host. |
+| B-508 | P0 | Signed releases (minisign or Sigstore), verified by `edge upgrade` | todo | Raised to P0 in M10 (now B-1019). SHA-256 from the same origin detects corruption, not a compromised release host. |
 | B-509 | P0 | First tagged release v0.1.0 | todo | **Needs the owner's go-ahead:** it publishes artifacts. |
 
 ## M6: benchmarks
@@ -136,6 +158,85 @@ Decisions are recorded in [docs/adr/](docs/adr/):
 | B-807 | P1 | UI-triggered upgrade and rollback via a root systemd path unit | partial | The request file, the refusal without the helper (409 with hint), and `edge upgrade --from-request` are implemented. **The systemd trigger hasn't been exercised on a real host** (B-410). |
 | B-808 | P1 | Update check (`<release_url>/latest` redirect) | done-weak | Version comparison is unit-tested. There's no published release to check against yet. |
 | B-809 | P1 | Route-specific logs beyond access lines | done-weak | Filtering covers entries tagged with the route and messages that mention its upstreams, domains or root. That heuristic can include unrelated lines that mention the same upstream. |
+
+
+## M9: centralized variables via @appport/resolver (optional integration, ADR-0003)
+
+**Architecture:**
+
+- **Resolver owns** values, secrets, revisions, grants, authorization and live resolution.
+- **Edge owns** the management interface, the mapping convention (`ref://<env>/vars/<app>`, schema-restricted to `ref://` strings), status views, an export contract, and a process-start launcher.
+- **Applications own** their variable names.
+- **Independence:** no `[resolver]` section means no Resolver code path runs. No Node.js, AppPort or Boundry code is linked; the client is Rust over the existing hyper and rustls stack.
+
+**Security requirements** (all tested in `tests/vars.rs` against a real Resolver 0.4.3):
+
+- Edge never shows, returns, logs, audits or persists values or secret material, including `value` references.
+- Edge has no reveal operation, and its own key needs no `reveal` grant.
+- Mutations require the authenticated management API (session plus CSRF, or the root-only socket) and are audited without values.
+- Resolver's grants enforce environment separation.
+- Mistaken input, such as a value instead of a `ref://`, is never echoed.
+- If Resolver is unavailable, Edge reports it explicitly and never substitutes stale values.
+
+**Discovery evidence:** ADR-0003, docs/integrations/resolver-protocol.md. The wire protocol, authorization, schema enforcement and secret metadata were all observed on a real instance.
+
+| ID | P | Item | Deps | Status | Evidence |
+|---|---|---|---|---|---|
+| B-901 | P0 | Integration discovery and ADR-0003 (protocol, authorization, consumers, remote management, gaps) | — | done | ADR-0003; protocol doc |
+| B-902 | P0 | `[resolver]` config (url, api_key_file, environments, vars_prefix, timeout), validated; a missing key file is health, not a startup failure | B-901 | done | config validation; `unreachable_resolver_degrades_gracefully` |
+| B-903 | P0 | Rust AppPort HTTP client (`src/resolver.rs`): envelopes, error classification, hints, no body logging, no caching | B-902 | done | e2e test against real Resolver |
+| B-904 | P0 | Variables operations (`src/vars.rs`): overview, inspect, set/unset, mapping and reference history, rollback, list refs, set target, rotate secret, grants, access test, export, exec resolution; values stripped by `meta()` | B-903 | done | `vars::tests` (2), `real_resolver_end_to_end` |
+| B-905 | P0 | Management API `/api/vars/*` via one `vars_dispatch`, shared by the API and the offline CLI; audit without values | B-904 | done | e2e (UI-API writes, CLI writes and audit contents) |
+| B-906 | P0 | CLI `edge vars …` (status, list, inspect, set, unset, history, rollback, validate, export, exec, refs, target, rotate, grants) | B-905 | done | e2e test; manual run against a real Resolver (exec fails closed on a missing reference; the prod key is denied dev) |
+| B-907 | P0 | UI Variables screen: Applications matrix, References, Grants; not-configured and unhealthy states | B-905 | done | The browser smoke test covers the not-configured state; `scripts/ui-vars-smoke.mjs` automates the configured flows against a real Resolver (B-912). |
+| B-908 | P0 | Environment-specific mappings, with Resolver-enforced separation | B-904 | done | e2e: dev and prod refs differ; a dev-only key is `forbidden` on prod; the prod app key is refused the dev mapping |
+| B-909 | P0 | Graceful degradation: no config; configured but unreachable; Resolver stops mid-run | B-905 | done | `works_without_resolver`, `unreachable_resolver_degrades_gracefully`, e2e tail |
+| B-910 | P0 | No-leak guarantee | B-904 | done | e2e asserts that sentinel secrets, a password-bearing value and all API keys appear in none of: CLI and API output, server log, audit trail, config, state files. **This test found and fixed a real leak:** a rejected mistaken input was echoed into the audit trail and log. |
+| B-911 | P1 | Persistence across Edge restart | B-905 | done | e2e (mappings live in Resolver) |
+| B-912 | P1 | Automate configured-state Variables UI flows in the browser test (needs Node Resolver in the UI CI job) | B-907 | done | `scripts/ui-vars-smoke.mjs` runs in the CI UI job with a real Resolver and checks 32 responses for leaks |
+| B-913 | P1 | Edit grants from Edge (`resolver.grant` / `ungrant`) | B-904 | deferred | Decided in M10: Grants are Resolver's authorization model, and Edge won't be a second one |
+| B-914 | P2 | Live-update helper for apps that can't embed the resolver client (e.g. restart on mapping change via `resolver.watch`) | B-906 | deferred | Decided in M10: it would make Edge a process supervisor. A running process's environment can't change; restart to pick up new values. |
+
+**Integration requirements for Resolver** (not worked around in Edge):
+
+- **RQ-1:** test `reveal` permission without revealing.
+- **RQ-2:** paging for `resolver.list`.
+- **RQ-3:** dry-run `put`.
+- **RQ-4:** roles or groups for grants.
+
+## M10: production readiness (v0.2.0)
+
+This milestone proves readiness rather than adding features. Baseline: `claude/edge-initial` at `0c45265`, which contains v0.1, the port-race fix `d769f42` and the Resolver integration. `main` (`f07f926`) lacks those, and no tags exist (B-509). Work is on `claude/edge-readiness-v0.2`. The release candidate is **0.2.0-rc.3**.
+
+| ID | Pri | Item | Status | Evidence / decision |
+|---|---|---|---|---|
+| B-1001 | P0 | `edge doctor [--json] [--strict]`: PASS/INFO/WARN/FAIL per check with a remedy. Edge health is kept separate from the optional Resolver integration. | done | `tests/doctor.rs` (3). Regression fixed: the UI check reported PASS when another process held the UI port (`tests/resilience.rs`). |
+| B-1002 | P0 | `edge preflight [--external]`: ports, permissions, DNS, backups. Never claims inbound reachability (`UNTESTED`). | done | `tests/doctor.rs` |
+| B-1003 | P0 | Resolver over real HTTPS: chain and hostname verification, private CA (`ca_file`, fails closed), DNS failure, timeout, malformed responses, restart recovery | done | `tests/resolver_https.rs` (real Resolver behind a TLS-terminating Edge, loopback). Not verified across the internet (needs a VPS). |
+| B-1004 | P0 | Authority boundaries and no-leak, with sentinel secrets in every sink (API, browser, CLI, logs, config, state) | done | `tests/security_boundaries.rs`, `scripts/ui-vars-smoke.mjs` (32 responses checked) |
+| B-1005 | P0 | `vars exec` scrutiny: app key only, no values on argv or disk, exit code and signals pass through, fail-closed start, pinned Resolver | done | `tests/security_boundaries.rs`, `tests/vars.rs`, `tests/root_hardening.rs` |
+| B-1006 | P0 | Backup and restore of Edge-owned state with full disaster recovery | done | `tests/backup.rs`: real Pebble certificate, real Resolver. The installation and the CA are destroyed, then restored: same certificate, history, audit and UI password. Privilege-separated as root (`tests/root_hardening.rs`). |
+| B-1007 | P0 | Failure injection: concurrent writers, connection limit, disk full, crash debris, truncated bundle, DNS failure, UI port conflict | done-weak | `tests/resilience.rs` (6). The disk-full case needs root and a tmpfs; it runs where the suite runs as root. |
+| B-1008 | P0 | Independent security review, fix critical and high findings | done | Three rounds (review, adversarial re-verification, third pass). C1/C2/H1/H2/H4/M1–M4 fixed; H3 mitigated. See [docs/SECURITY.md](docs/SECURITY.md#02-security-review). Tests: `tests/root_hardening.rs` (6, as root), `tests/review_fixes.rs` (5). |
+| B-1009 | P0 | Dependency audit | done | `cargo audit` in CI. RUSTSEC-2026-0009 (`time`) fixed; MSRV 1.88. |
+| B-1010 | P1 | Tamper-evident audit trail (hash chain or append-only sink); audit reload and route tests | todo | M5 residual: the edge process can rewrite its own audit file. |
+| B-1011 | P2 | Directory redirect with `strip_path` drops the route prefix (could emit `//name/`) | todo | L4 from the review; reported, not yet reproduced. |
+| B-1012 | P2 | Drop or overwrite client `Forwarded` / `X-Real-IP` | todo | L5 |
+| B-1013 | P1 | Per-application allowlist of variable names for `vars exec` | todo | H3 residual: the deny-list can't be complete. |
+| B-1014 | P0 | Release engineering: reproducible artifacts, artifact verification, upgrade from v0.1.0, aarch64 run | done | Two builds of the same commit from different directories were bit-identical (all 4 SHA-256s). `scripts/rc-verify.sh` passed for rc.2 and rc.3: checksums, tarballs, static ELF, both binaries serve (aarch64 under qemu-user), `install.sh` from a release tree and refusal of a tampered binary, upgrade 0.1.0 → RC via download and checksum, then rollback. Also fixed: `release.sh` ignored `CARGO_TARGET_DIR`. |
+| B-1015 | P0 | Performance regression against v0.1.0 | done | `bench/results/20261228-0530.md`: all workloads within ±4 %. Binary 7.5 → 8.2 MB, idle RSS +0.5 MB. Resolver configured but idle costs +120 kB, 0 CPU, no connections. |
+| B-1016 | P0 | ACME CA switch (staging → production) replaces certificates immediately | done | Found while writing the deployment checklist. `tests/acme.rs` `switching_acme_directory_replaces_certificates_now` fails without the fix. |
+| B-1017 | P0 | Production docs: DEPLOYMENT (checklist with commands and expected output), OPERATIONS, SECURITY, BACKUP-RESTORE, RESOLVER-INTEGRATION | done | [docs/](docs/) |
+| B-1018 | P0 | Real-server verification: systemd lifecycle, `edge` user and sandbox, public DNS and firewall, Let's Encrypt staging then production, remote Resolver over the internet, reboot | todo | **Needs a public VPS.** None of these can be proven in a container. Steps are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Includes B-410 and B-210. |
+| B-1019 | P0 | Signed releases (was B-508), verified by `install.sh` and `edge upgrade` | todo | The largest remaining supply-chain gap. |
+| B-1020 | P2 | Layout with a root-owned config directory and an edge-owned state directory: management commands switch to the service user, who can't write the config | todo | Found in review round 3. The standard install isn't affected. |
+
+**Decisions:**
+
+- **B-913 (edit grants in Edge): deferred permanently.** Grants are Resolver's authorization model, and Resolver already provides `resolver grant` / `ungrant`. Edge would become a second authorization system.
+- **B-914 (live-restart helper): deferred.** `vars exec` replaces the process, so restarting on mapping changes would make Edge a process supervisor (new architecture). Applications that need live values use the resolver client's `watch`.
+- **Rollback:** binary rollback is root-CLI only. The UI may only request upgrades to newer releases.
+- **Release location:** `release_url` is no longer read from the config, where it is ignored with a warning. A mirror is set with `EDGE_RELEASE_URL` in root's service environment.
 
 ## Reproducibility (B-507)
 
@@ -172,13 +273,13 @@ Plugin ecosystem, cloud control plane, hosted SaaS, Kubernetes orchestration, a 
 - **Sessions.** UI sessions are in memory, so a restart logs everyone out.
 - **Logs.** The log ring holds 5,000 events in memory. journald has the full history under systemd.
 - **Metrics.** CPU and memory metrics are Linux-only (`/proc`).
-- **Upgrade helper path.** It watches `/var/lib/edge/upgrade-request.json`. A custom `state_dir` breaks UI-triggered upgrades.
+- **Upgrade helper path.** It watches `/var/lib/edge/upgrade-request.json`. A custom `state_dir` breaks UI-triggered upgrades, and the helper's health check always uses `/var/lib/edge/admin.sock`.
 - **Validation scope.** Each config change is validated against the whole file. If an unrelated route's static root was deleted, changes are refused until it's fixed (the error names the route).
 
 ## Next tasks (in order)
 
-1. **B-509:** first tagged release, v0.1.0. This needs the owner's go-ahead because it publishes artifacts. It unblocks verifying B-504, B-808 and B-402's download path.
-2. **B-410:** real systemd VM test of install, upgrade, rollback, the UI upgrade helper (B-807) and the unit hardening.
-3. **B-210:** Let's Encrypt staging run on a public VPS (`scripts/acme-staging-test.sh`).
-4. **B-508:** signed releases.
-5. **B-604:** soak test, WebSocket throughput, ARM64 benchmark.
+1. **B-1018:** run [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) end to end on a public VPS (x86_64 and arm64): the systemd lifecycle, Let's Encrypt staging then production, reboot, a remote Resolver, UI upgrade through the helper. Record the results here.
+2. **B-509:** tag and publish. v0.1.0 at `d769f42` was approved, but the tag push was refused by this session's git proxy (HTTP 403). Publishing 0.2.0 needs the owner's go-ahead. Merging `claude/edge-initial` into `main` is also the owner's call.
+3. **B-1019:** signed releases.
+4. **B-1010, B-1013:** tamper-evident audit; per-application variable allowlist.
+5. **B-604:** soak test, WebSocket throughput, benchmark on real arm64 hardware.

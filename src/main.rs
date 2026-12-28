@@ -1,18 +1,22 @@
 mod acme;
 mod admin;
 mod api;
+mod backup;
 mod certs;
 mod cli;
 mod config;
+mod doctor;
 mod files;
 mod http_util;
 mod log;
 mod manage;
 mod ops;
 mod proxy;
+mod resolver;
 mod server;
 mod ui;
 mod util;
+mod vars;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -48,6 +48,7 @@ The UI is then served at `https://admin.example.com/`. It gets an automatic cert
 | **Overview** | Overall health, version, uptime, CPU and memory (sampled from `/proc` every 2 s), connections, request count, routes and upstreams (healthy, degraded, down, disabled), certificates (valid, pending, failing, next expiry), recent warnings and errors, recent events. |
 | **Routes** | Every route with its address, destination, HTTPS state, health, and last health check. **Add** is a short form: name, domains, destination, path, health check, HTTPS on or off. You can also **edit**, **disable** or **enable**, **remove**, **test** connectivity (TCP connect and an HTTP request to each upstream, with timings), and open **logs** filtered to the route. Upstreams show "not checked yet" until a health check has actually run. |
 | **Certificates** | Domain, state, source (ACME or manual), issuer, expiry, last attempt and challenge type, last success, next retry, and the last error with a concrete hint. For example: "DNS for X does not resolve…", "The CA could not connect… check ports 80/443", or rate limiting. **Retry now** skips the backoff. Private keys are never shown or sent. |
+| **Variables** | Only if `[resolver]` is configured; otherwise it explains that the integration is off. **Applications:** environment matrix of variables (reference, status, kind, revision), with set, change, remove, mapping history and rollback, and a test of an application key's read access. **References:** browse, history, rollback, set target, rotate secret (write-only field). **Grants:** Resolver's grants (read-only). Values and secrets are never shown. See [variables.md](variables.md). |
 | **Logs** | Live event stream (long-polling) with filters for level, category (access, config, cert, health, system), route, and free-text search. Access logs appear when `access_log` is on. |
 | **Settings** | A form covering: HTTP/HTTPS ports, bind address, max connections, ACME email, CA (production or staging), renewal window, log level, access log, timeouts, health-check interval, UI listen address, remote UI domain. Changes that need a restart are reported. **Advanced:** the full configuration file in an editor, validated before saving. Also **configuration history** with restore, and the **audit trail** (who changed what, when, and whether it was rejected). |
 | **System** | Version, commit, platform, binary path, listeners, resources, **check for updates**, **upgrade**, and **roll back**. |
@@ -65,11 +66,13 @@ That's why a route added in the UI shows up in `edge route list` straight away, 
 
 ## Upgrades from the UI
 
-The server runs as an unprivileged, sandboxed user and can't replace its own binary. `edge install` adds a root-run systemd path unit (`edge-upgrade.path` and `edge-upgrade.service`). When you click Upgrade or Roll back:
+The server runs as an unprivileged, sandboxed user and can't replace its own binary. `edge install` adds a root-run systemd path unit (`edge-upgrade.path` and `edge-upgrade.service`). When you click Upgrade:
 
 1. The UI writes a request file to the state directory.
-2. systemd runs `edge upgrade --from-request …` as root, with the same checksum verification, self-check, and automatic rollback as `sudo edge upgrade`.
+2. systemd runs `edge upgrade --from-request …` as root. The helper treats the request as untrusted: it reads only a small regular file (never through a link), accepts only an upgrade to a strictly formatted version that is newer than the installed one, never reads the config file, and downloads only from the official releases (or `EDGE_RELEASE_URL` in root's service environment). Then it applies the same checksum verification, self-check and automatic rollback as `sudo edge upgrade`.
 3. The result appears on the System screen.
+
+Rolling back to the previous binary is not offered in the UI: that binary may predate security fixes. Use `sudo edge rollback` on the server.
 
 Without systemd, or without the helper, the buttons are disabled and the screen shows the CLI command instead.
 
@@ -77,4 +80,4 @@ Without systemd, or without the helper, the buttons are disabled and the screen 
 
 ## Security model
 
-See [security.md](security.md#management-interface) and [ADR-0002](adr/0002-management-api-and-ui.md).
+See [SECURITY.md](SECURITY.md#management-interface) and [ADR-0002](adr/0002-management-api-and-ui.md).

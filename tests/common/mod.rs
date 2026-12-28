@@ -2,6 +2,8 @@
 //! and real local upstream servers.
 #![allow(dead_code)]
 
+pub mod pebble;
+pub mod resolver;
 pub mod tls;
 
 use bytes::Bytes;
@@ -34,12 +36,23 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// A currently free port that this test process has never handed out before.
+/// (The OS can return a just-released port again; without this check two
+/// components of one test, e.g. edge and Pebble, could be given the same port.)
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 pub struct Edge {
@@ -87,20 +100,63 @@ impl Edge {
     }
 
     pub fn spawn(mut self) -> Edge {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log)
-            .unwrap();
-        let child = Command::new(BIN)
-            .args(["--config", self.config.to_str().unwrap(), "run"])
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .expect("spawn edge");
-        self.child = Some(child);
-        self.wait_ready();
-        self
+        // A port that was free when the test picked it can be taken by another socket before
+        // edge binds it (ephemeral ports are shared by the whole machine). That is a harness
+        // race, not an edge failure: move edge's listeners to fresh ports and try again.
+        for attempt in 0..3 {
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log)
+                .unwrap();
+            let child = Command::new(BIN)
+                .args(["--config", self.config.to_str().unwrap(), "run"])
+                .stdout(Stdio::null())
+                .stderr(log)
+                .spawn()
+                .expect("spawn edge");
+            self.child = Some(child);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if self.cli(&["status"]).status.success() {
+                    return self;
+                }
+                let exited = self
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let taken = |p: u16| {
+                    self.logs().contains(&format!(
+                        "cannot listen on port {p}: Address already in use"
+                    ))
+                };
+                if exited && attempt < 2 && (taken(self.http_port) || taken(self.https_port)) {
+                    let text = std::fs::read_to_string(&self.config).unwrap();
+                    let (h, s) = (free_port(), free_port());
+                    let text = text
+                        .replace(
+                            &format!("http_port = {}\n", self.http_port),
+                            &format!("http_port = {h}\n"),
+                        )
+                        .replace(
+                            &format!("https_port = {}\n", self.https_port),
+                            &format!("https_port = {s}\n"),
+                        );
+                    std::fs::write(&self.config, text).unwrap();
+                    (self.http_port, self.https_port) = (h, s);
+                    break;
+                }
+                if exited || Instant::now() > deadline {
+                    panic!("edge did not start:\n{}", self.logs());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        unreachable!()
     }
 
     pub fn pid(&self) -> u32 {

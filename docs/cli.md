@@ -119,6 +119,10 @@ For every certificate, shows:
 
 Skips the backoff and tries to obtain the certificate now.
 
+## Variables (optional Resolver integration)
+
+`edge vars status | list | inspect | set | unset | history | rollback | validate | export | exec | refs | target | rotate | grants`. `edge vars exec` takes `--resolver-url URL` and `--ca-file PEM` to pin the Resolver; they are required when the caller does not own the config file (see [RESOLVER-INTEGRATION.md](RESOLVER-INTEGRATION.md)). These never print values or secrets. The full guide is [variables.md](variables.md). Commands go through the running server's API, or call Resolver directly with the same operations when the server isn't running.
+
 ## Management UI
 
 | Command | What it does |
@@ -139,6 +143,10 @@ Skips the backoff and tries to obtain the certificate now.
 | `edge config audit [-n N]` | The audit trail: time, actor (`cli`, `cli-offline`, `ui:<session>`), action, outcome. |
 | `edge config rollback [ID]` | Restore a saved configuration (default: the most recent) and reload. The configuration it replaces is saved too, so a rollback can be undone. |
 | `edge upgrade [--version V \| --file PATH [--sha256 HEX]] [--no-restart]` | See [install.md](install.md#upgrades-and-rollback). |
-| `edge rollback [--no-restart]` | Swap back to the previous binary and restart. |
+| `edge rollback [--no-restart]` | Swap back to the previous binary and restart (root CLI only; not available from the UI). |
+| `edge doctor [--json] [--strict]` | Diagnose the installation: PASS/INFO/WARN/FAIL per check with a remedy. Exits non-zero on FAIL (`--strict`: also on WARN and on an unhealthy Resolver integration). Resolver problems are reported as the optional integration, never as Edge failures. |
+| `edge preflight [--external] [--json]` | Before going live: ports, permissions, DNS and ACME prerequisites from this host. `--external` adds checks that need outbound network. It never claims the host is reachable from the internet; that can only be tested from outside. |
+| `edge backup DIR` | Back up Edge-owned state into a new directory (0700, SHA-256 manifest). See [BACKUP-RESTORE.md](BACKUP-RESTORE.md). |
+| `edge restore DIR [--dry-run] [--force]` | Verify and restore a backup (server must be stopped). |
 | `edge version` | Version, commit, OS and architecture. |
 | `edge run` | Run the server in the foreground. This is what systemd runs. |

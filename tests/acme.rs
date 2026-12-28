@@ -6,196 +6,17 @@
 //! and setting EDGE_REQUIRE_PEBBLE=1 turns a missing Pebble into a failure.
 
 mod common;
+use common::pebble::*;
 use common::tls::*;
 use common::*;
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::time::{Duration, Instant};
-
-struct Pebble {
-    children: Vec<Child>,
-    directory: String,
-    management: u16,
-    minica: PathBuf,
-    dir: PathBuf,
-}
-
-impl Drop for Pebble {
-    fn drop(&mut self) {
-        for c in &mut self.children {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-fn pebble_bins() -> Option<(PathBuf, PathBuf, PathBuf)> {
-    let bin = std::env::var_os("PEBBLE_BIN_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("go/bin"));
-    let (p, c) = (bin.join("pebble"), bin.join("pebble-challtestsrv"));
-    // Test certificates ship in the pebble module source.
-    let certs = std::env::var_os("PEBBLE_CERTS_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let modroot = PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join("go/pkg/mod/github.com/letsencrypt/pebble");
-            let mut v: Vec<_> = std::fs::read_dir(modroot)
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.to_string_lossy().contains("/v2@"))
-                .collect();
-            v.sort();
-            v.pop().map(|p| p.join("test/certs"))
-        })?;
-    if p.is_file() && c.is_file() && certs.join("pebble.minica.pem").is_file() {
-        Some((p, c, certs))
-    } else {
-        None
-    }
-}
-
-fn skip_or_fail(test: &str) -> bool {
-    if std::env::var("EDGE_REQUIRE_PEBBLE").as_deref() == Ok("1") {
-        panic!("{test}: pebble binaries not found and EDGE_REQUIRE_PEBBLE=1");
-    }
-    eprintln!(
-        "SKIP {test}: pebble / pebble-challtestsrv not found (go install github.com/letsencrypt/pebble/v2/cmd/...@latest)"
-    );
-    true
-}
-
-fn wait_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("port {port} did not open");
-}
-
-/// Start challtestsrv (DNS) + pebble validating against the given HTTP/TLS ports.
-fn start_pebble(tag: &str, http_port: u16, tls_port: u16) -> Option<Pebble> {
-    let (pebble, chall, certs) = pebble_bins()?;
-    let dir = temp_dir(&format!("pebble-{tag}"));
-    let (dns, chall_mgmt, acme, mgmt) = (free_port(), free_port(), free_port(), free_port());
-    let mut children = Vec::new();
-    children.push(
-        Command::new(chall)
-            .args([
-                "-defaultIPv4",
-                "127.0.0.1",
-                "-defaultIPv6",
-                "",
-                "-dnsserver",
-                &format!("127.0.0.1:{dns}"),
-                "-management",
-                &format!("127.0.0.1:{chall_mgmt}"),
-            ])
-            .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?,
-    );
-    let cfg = serde_json::json!({"pebble": {
-        "listenAddress": format!("127.0.0.1:{acme}"),
-        "managementListenAddress": format!("127.0.0.1:{mgmt}"),
-        "certificate": certs.join("localhost/cert.pem"),
-        "privateKey": certs.join("localhost/key.pem"),
-        "httpPort": http_port,
-        "tlsPort": tls_port,
-        "ocspResponderURL": "",
-        "externalAccountBindingRequired": false,
-        "keyAlgorithm": "ecdsa",
-    }});
-    let cfg_path = dir.join("pebble.json");
-    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
-    let log = std::fs::File::create(dir.join("pebble.log")).unwrap();
-    children.push(
-        Command::new(pebble)
-            .args([
-                "-config",
-                cfg_path.to_str().unwrap(),
-                "-dnsserver",
-                &format!("127.0.0.1:{dns}"),
-            ])
-            .env("PEBBLE_VA_NOSLEEP", "1")
-            .env("PEBBLE_WFE_NONCEREJECT", "0")
-            .env("PEBBLE_AUTHZREUSE", "0")
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .ok()?,
-    );
-    wait_port(acme);
-    wait_port(mgmt);
-    Some(Pebble {
-        children,
-        directory: format!("https://127.0.0.1:{acme}/dir"),
-        management: mgmt,
-        minica: certs.join("pebble.minica.pem"),
-        dir,
-    })
-}
-
-impl Pebble {
-    fn server_config(&self, challenge: &str, extra: &str) -> String {
-        format!(
-            "acme_directory = \"{}\"\nacme_ca_root = \"{}\"\nacme_challenge = \"{challenge}\"\ncert_check_interval_secs = 1\n{extra}",
-            self.directory,
-            self.minica.display()
-        )
-    }
-    /// Pebble's (per-run) issuing root, so test clients can verify served certificates.
-    fn issuing_root(&self) -> PathBuf {
-        let out = self.dir.join("root.pem");
-        let o = Command::new("curl")
-            .args([
-                "-sf",
-                "--cacert",
-                self.minica.to_str().unwrap(),
-                &format!("https://127.0.0.1:{}/roots/0", self.management),
-                "-o",
-                out.to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(o.success(), "fetch pebble root");
-        out
-    }
-    fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("pebble.log")).unwrap_or_default()
-    }
-}
 
 fn route(domain: &str, up: u16) -> String {
     format!(
         "[[route]]\nname = \"app\"\ndomains = [\"{domain}\"]\nupstreams = [\"http://127.0.0.1:{up}\"]\n"
     )
-}
-
-fn wait_for_cert(edge: &Edge, pebble: &Pebble, domain: &str) {
-    let ok = wait_until(Duration::from_secs(60), || {
-        let o = edge.cli(&["cert", "list"]);
-        let s = String::from_utf8_lossy(&o.stdout).to_string();
-        s.lines().any(|l| {
-            l.starts_with(domain)
-                && l.contains("acme")
-                && l.contains(" valid ")
-                && !l.contains("1970")
-        })
-    });
-    assert!(
-        ok,
-        "no certificate for {domain}\n--- edge ---\n{}\n--- pebble ---\n{}",
-        edge.logs(),
-        pebble.log()
-    );
 }
 
 fn mode(p: &Path) -> u32 {
@@ -572,4 +393,56 @@ async fn remote_ui_requires_https_domain_and_password() {
     )
     .await;
     assert_eq!(r.status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_acme_directory_replaces_certificates_now() {
+    let up = upstream("a").await;
+    let mut edge = Edge::configure(temp_dir("acme-switch"), "", "");
+    let Some(pebble) = start_pebble("switch", edge.http_port, edge.https_port) else {
+        skip_or_fail("switching_acme_directory_replaces_certificates_now");
+        return;
+    };
+    let domain = "switch.example.org";
+    let server = pebble.server_config("http-01", "");
+    edge.write_config(&server, &route(domain, up));
+    edge = edge.spawn();
+    wait_for_cert(&edge, &pebble, domain);
+    let root = pebble.issuing_root();
+    let (_, _, _, first) = tls_get(edge.https_port, domain, client_config(&[&root], &[]), "/id")
+        .await
+        .unwrap();
+    // Same CA reached through a different directory URL stands in for staging -> production:
+    // the certificate is well within its validity, so only the CA change can trigger this.
+    assert!(server.contains("127.0.0.1"), "{server}");
+    edge.write_config(
+        &server.replace("https://127.0.0.1:", "https://localhost:"),
+        &route(domain, up),
+    );
+    edge.cli_ok(&["reload"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut replaced = false;
+    while Instant::now() < deadline {
+        let (_, status, _, cert) =
+            tls_get(edge.https_port, domain, client_config(&[&root], &[]), "/id")
+                .await
+                .unwrap();
+        assert_eq!(status, 200, "serving continues during the switch");
+        if cert != first {
+            replaced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        replaced,
+        "certificate from the previous CA was not replaced\n{}",
+        edge.logs()
+    );
+    assert!(
+        edge.logs()
+            .contains("requesting one from https://localhost:"),
+        "{}",
+        edge.logs()
+    );
 }
