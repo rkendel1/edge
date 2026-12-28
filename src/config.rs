@@ -486,7 +486,23 @@ impl Config {
             }
         }
         if let Some(r) = &self.resolver {
-            if !(r.url.starts_with("https://") || r.url.starts_with("http://"))
+            let loopback_http = r.url.strip_prefix("http://").is_some_and(|rest| {
+                let host = rest.split(['/', '?']).next().unwrap_or("");
+                let host = host
+                    .rsplit_once(':')
+                    .map(|(h, p)| {
+                        if p.bytes().all(|b| b.is_ascii_digit()) {
+                            h
+                        } else {
+                            host
+                        }
+                    })
+                    .unwrap_or(host);
+                matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.starts_with("127.")
+            });
+            if r.url.starts_with("http://") && !loopback_http {
+                errs.push(format!("resolver: url {:?} must use https:// (plain http is only allowed to a loopback address: keys and secret material would travel in cleartext)", r.url));
+            } else if !(r.url.starts_with("https://") || r.url.starts_with("http://"))
                 || r.url.contains(char::is_whitespace)
             {
                 errs.push(format!(
@@ -544,6 +560,13 @@ impl Config {
                     "route {:?}: root {:?} is not a directory",
                     r.name, r.root
                 ));
+            } else if r.is_static()
+                && let Some(why) = self.sensitive_static_root(Path::new(&r.root))
+            {
+                errs.push(format!(
+                    "route {:?}: refusing to serve {:?}: {why}",
+                    r.name, r.root
+                ));
             }
         }
         if !self.server.acme_ca_root.is_empty() && !Path::new(&self.server.acme_ca_root).is_file() {
@@ -553,6 +576,52 @@ impl Config {
             ));
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+}
+
+impl Config {
+    /// Why a static root must not be served, if it would expose Edge's own secrets or system
+    /// files (security review H2: a UI admin must not be able to read the edge user's files).
+    pub fn sensitive_static_root(&self, root: &Path) -> Option<String> {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let root = canon(root);
+        if root == Path::new("/") {
+            return Some("the filesystem root".into());
+        }
+        // Whole trees that are never web content, and parents whose subdirectories may be.
+        for sys in ["/etc", "/root", "/proc", "/sys", "/dev", "/boot"] {
+            if root.starts_with(sys) {
+                return Some(format!("{sys} is a system directory"));
+            }
+        }
+        for parent in [
+            "/var", "/var/lib", "/var/log", "/run", "/home", "/usr", "/tmp",
+        ] {
+            if root == Path::new(parent) {
+                return Some(format!(
+                    "{parent} is a system directory (serve a subdirectory)"
+                ));
+            }
+        }
+        let mut secrets: Vec<PathBuf> = vec![canon(&self.state_dir())];
+        if let Some(r) = &self.resolver {
+            secrets.push(canon(Path::new(&r.api_key_file)));
+            if !r.ca_file.is_empty() {
+                secrets.push(canon(Path::new(&r.ca_file)));
+            }
+        }
+        for r in self.routes.iter().filter(|r| r.tls == TlsMode::Manual) {
+            secrets.push(canon(Path::new(&r.key_file)));
+        }
+        for s in &secrets {
+            if s.starts_with(&root) || root.starts_with(s) {
+                return Some(format!(
+                    "it overlaps {} (Edge's keys or state)",
+                    s.display()
+                ));
+            }
+        }
+        None
     }
 }
 

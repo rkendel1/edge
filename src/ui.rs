@@ -399,6 +399,25 @@ async fn handle_inner(
                 .ok()
                 .and_then(|v| v["password"].as_str().map(str::to_string))
                 .unwrap_or_default();
+            // At most two password verifications at a time, host-wide (each is a 600k-iteration
+            // PBKDF2): concurrent guesses queue instead of starving the proxy of CPU, and the
+            // per-address lockout can't be raced by sending many attempts at once.
+            static VERIFY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let Ok(_permit) = tokio::time::timeout(Duration::from_secs(10), VERIFY.acquire()).await
+            else {
+                return error_response(&ApiError::new(
+                    429,
+                    "too many login attempts in progress",
+                    "Try again in a few seconds.",
+                ));
+            };
+            if app.ui.locked_out(peer.ip()) {
+                return error_response(&ApiError::new(
+                    429,
+                    "too many failed logins",
+                    format!("Wait {LOCKOUT_SECS} seconds and try again."),
+                ));
+            }
             let sd = state_dir.clone();
             let ok = tokio::task::spawn_blocking(move || verify_password(&sd, &pw))
                 .await
@@ -463,7 +482,7 @@ async fn handle_inner(
             .get("x-edge-csrf")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if sent != csrf || !origin_ok(&req) {
+        if !ct_eq(sent.as_bytes(), csrf.as_bytes()) || !origin_ok(&req) {
             return error_response(&ApiError::new(
                 403,
                 "missing or invalid CSRF token",
@@ -511,6 +530,10 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) {
                 .await;
         });
     }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

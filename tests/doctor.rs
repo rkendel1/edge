@@ -123,9 +123,12 @@ async fn resolver_failure_is_an_integration_failure_not_an_edge_failure() {
 async fn preflight_checks_ports_and_never_assumes_external_reachability() {
     let dir = temp_dir("preflight");
     let routes = "[[route]]\nname = \"app\"\ndomains = [\"app.example.org\"]\nupstreams = [\"http://127.0.0.1:9\"]\n";
-    let edge = Edge::configure(dir.clone(), "", routes);
-    // Someone else holds the HTTP port.
-    let squatter = std::net::TcpListener::bind(("127.0.0.1", edge.http_port)).unwrap();
+    let mut edge = Edge::configure(dir.clone(), "", routes);
+    // Someone else holds the HTTP port (bound first, then given to edge's config: binding a
+    // port that was free a moment ago could race with other sockets in the test run).
+    let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    edge.http_port = squatter.local_addr().unwrap().port();
+    edge.write_config("", routes);
     let (ok, v, out) = run_json(&edge, &["preflight", "--json"]);
     assert!(!ok, "{out}");
     assert_eq!(check(&v, "local", "HTTP port")["level"], "FAIL");

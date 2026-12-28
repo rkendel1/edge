@@ -1196,13 +1196,21 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
             Ok(())
         }
         "exec" => {
-            let usage = "edge vars exec --app A --env E --key-file F -- command [args]";
+            let usage = "edge vars exec --app A --env E --key-file F [--resolver-url URL] [--ca-file PEM] -- command [args]";
             let (app, env, kf) = (need(args, "app", usage)?, need(args, "env", usage)?, need(args, "key-file", usage)?);
             let Some((cmd, cmd_args)) = child.split_first() else { return Err(usage.into()) };
             let cfg = store.load()?;
-            let rc = cfg.resolver.as_ref().ok_or("Resolver integration is not configured ([resolver] section)")?;
+            let mut rc = cfg.resolver.clone().ok_or("Resolver integration is not configured ([resolver] section)")?;
+            // The application's key is sent to this Resolver: the application owner can pin it
+            // instead of trusting the config file (which the edge user can edit).
+            if let Some(u) = args.get("resolver-url") {
+                rc.url = u.to_string();
+            }
+            if let Some(ca) = args.get("ca-file") {
+                rc.ca_file = ca.to_string();
+            }
             let key = std::fs::read_to_string(kf).map_err(|e| format!("{kf}: {e}"))?;
-            let c = crate::resolver::ResolverClient::new(rc);
+            let c = crate::resolver::ResolverClient::new(&rc);
             let vals = block_on(crate::vars::resolve_for_exec(&c, env, app, key.trim())).map_err(|e| format!("{}\nhint: {}", e.error, e.hint))?;
             eprintln!("edge: starting {cmd} with {} variables from {app}/{env} (values resolved at start; restart to pick up changes)", vals.len());
             use std::os::unix::process::CommandExt;

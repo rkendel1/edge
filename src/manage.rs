@@ -427,6 +427,11 @@ pub fn replace_config_text(store: &ConfigStore, text: &str, actor: &str) -> Resu
         let new = Config::parse(text)
             .map_err(|e| ApiError::bad(e, "Nothing was changed. Fix the TOML and save again."))?;
         store.update(|cfg| {
+            // The web UI must not repoint Edge's Resolver credentials (exfiltrating its key) or
+            // move its state (redirecting the audit trail): those are host-operator changes.
+            if actor.starts_with("ui:") && (new.resolver != cfg.resolver || new.server.state_dir != cfg.server.state_dir) {
+                return Err("the [resolver] section and server.state_dir can only be changed by the host operator (edit the file as root, then edge reload)".into());
+            }
             *cfg = new.clone();
             check_deep(cfg)
         })?;

@@ -25,6 +25,36 @@ pub fn mapping_schema() -> Value {
     })
 }
 
+/// Names that make a program load or run code chosen by whoever controls the value (dynamic
+/// loader, interpreters, shells, search paths). A mapping may never set them: otherwise anyone
+/// who can write a reference could run code inside the application (security review H3).
+pub fn dangerous_env_name(n: &str) -> bool {
+    const PREFIXES: [&str; 6] = ["LD_", "DYLD_", "PYTHON", "PERL5", "PERL_", "RUBY"];
+    const EXACT: [&str; 17] = [
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "BASH_ENV",
+        "ENV",
+        "BASH_FUNC",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "PATH",
+        "HOME",
+        "SHELL",
+        "IFS",
+        "GCONV_PATH",
+        "LOCPATH",
+        "MALLOC_CONF",
+        "PERLLIB",
+        "RUBYOPT",
+    ];
+    let u = n.to_ascii_uppercase();
+    EXACT.contains(&u.as_str())
+        || PREFIXES.iter().any(|p| u.starts_with(p))
+        || u.starts_with("BASH_FUNC_")
+}
+
 pub fn valid_var_name(n: &str) -> bool {
     let b = n.as_bytes();
     !b.is_empty()
@@ -142,7 +172,19 @@ async fn read_mapping(
     c: &ResolverClient,
     mref: &str,
 ) -> Result<Option<(u64, BTreeMap<String, Value>)>, ResolverError> {
-    match c.call("resolver.resolve", json!({ "ref": mref })).await {
+    read_mapping_as(c, mref, None).await
+}
+
+/// Read a mapping with a specific key (None = Edge's own key).
+async fn read_mapping_as(
+    c: &ResolverClient,
+    mref: &str,
+    key: Option<&str>,
+) -> Result<Option<(u64, BTreeMap<String, Value>)>, ResolverError> {
+    match c
+        .call_with_key("resolver.resolve", json!({ "ref": mref }), key)
+        .await
+    {
         Ok(out) => {
             if out["kind"] != "value" {
                 return Err(ResolverError {
@@ -348,6 +390,12 @@ pub async fn set_var(
     let cfg = c.config().clone();
     check_env(&cfg, env)?;
     check_app(app)?;
+    if dangerous_env_name(name) {
+        return Err(bad(
+            format!("{name} cannot be set through a mapping"),
+            "It controls how programs load code (loader, interpreter or search path); set it in the application's own service definition instead.",
+        ));
+    }
     if !valid_var_name(name) {
         return Err(bad(
             format!("invalid variable name {name:?}"),
@@ -664,7 +712,42 @@ pub async fn resolve_for_exec(
     app: &str,
     app_key: &str,
 ) -> Result<Vec<(String, String)>, VarsError> {
-    let refs = export(c, env, app).await?;
+    // Everything is read with the APPLICATION's key (security review H4): exec never needs
+    // Edge's own credential, and the application can only use what Resolver grants it.
+    let cfg = c.config().clone();
+    check_env(&cfg, env)?;
+    check_app(app)?;
+    let mref = mapping_ref(&cfg, env, app);
+    let Some((_, entries)) = read_mapping_as(c, &mref, Some(app_key)).await? else {
+        return Err(VarsError {
+            status: 404,
+            error: format!(
+                "{app} has no variables in {env} ({mref} does not exist or this key may not read it)"
+            ),
+            hint: format!("Grant the application key read on {mref}."),
+        });
+    };
+    let mut refs = BTreeMap::new();
+    for (name, r) in entries {
+        if dangerous_env_name(&name) || !valid_var_name(&name) {
+            return Err(VarsError {
+                status: 400,
+                error: format!(
+                    "mapping {mref} sets {name}, which edge vars exec refuses to pass to a program"
+                ),
+                hint: "Remove it from the mapping; nothing was started.".into(),
+            });
+        }
+        let r = r
+            .as_str()
+            .ok_or_else(|| VarsError {
+                status: 400,
+                error: format!("mapping {mref} maps {name} to something that is not a reference"),
+                hint: "Nothing was started.".into(),
+            })?
+            .to_string();
+        refs.insert(name, r);
+    }
     let mut out = Vec::new();
     for (name, r) in refs {
         let first = c
@@ -705,6 +788,46 @@ pub async fn resolve_for_exec(
         out.push((name, value));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod env_name_tests {
+    use super::*;
+
+    #[test]
+    fn code_loading_variables_can_never_be_mapped() {
+        for n in [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "PERL5OPT",
+            "RUBYOPT",
+            "BASH_ENV",
+            "ENV",
+            "JAVA_TOOL_OPTIONS",
+            "PATH",
+            "HOME",
+            "SHELL",
+            "IFS",
+            "GCONV_PATH",
+            "BASH_FUNC_x%%",
+        ] {
+            assert!(dangerous_env_name(n), "{n} must be refused");
+        }
+        for n in [
+            "DATABASE_URL",
+            "API_TOKEN",
+            "NODE_ENV",
+            "PORT",
+            "LOG_LEVEL",
+            "PATHNAME_PREFIX",
+        ] {
+            assert!(!dangerous_env_name(n), "{n} is an ordinary variable");
+        }
+    }
 }
 
 #[cfg(test)]

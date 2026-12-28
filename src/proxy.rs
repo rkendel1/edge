@@ -176,6 +176,7 @@ fn strip_hop_by_hop(h: &mut HeaderMap) {
         h.remove(n);
     }
     h.remove("proxy-connection");
+    h.remove("http2-settings");
 }
 
 fn upgrade_protocol(h: &HeaderMap) -> Option<HeaderValue> {
@@ -187,10 +188,17 @@ fn upgrade_protocol(h: &HeaderMap) -> Option<HeaderValue> {
             v.split(',')
                 .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
         });
-    if conn_upgrade {
-        h.get(header::UPGRADE).cloned()
-    } else {
-        None
+    // Only WebSocket is tunneled: other upgrades (notably h2c) would open a raw channel to the
+    // upstream that bypasses per-request routing and header rules.
+    match h.get(header::UPGRADE) {
+        Some(v)
+            if conn_upgrade
+                && v.to_str()
+                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("websocket")) =>
+        {
+            Some(v.clone())
+        }
+        _ => None,
     }
 }
 
