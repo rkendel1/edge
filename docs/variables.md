@@ -20,6 +20,16 @@ storefront  DATABASE_URL  ── prod ──▶  ref://prod/database/url  ──
 
 ## Setup
 
+If Resolver is already running, connect in one step, from the **Variables** screen or:
+
+```
+edge vars connect --url http://127.0.0.1:21020
+```
+
+It asks for a Resolver admin key, uses it once to create Edge's own key with `read` and `write` on each environment (no `reveal`, no `admin`), saves that key to `resolver.key` beside `edge.toml`, and writes the `[resolver]` section. The admin key is not stored or logged. Without `admin`, the Grants tab can't list grants; grant it by hand only if you accept that an admin key can grant itself `reveal`.
+
+To do the same by hand:
+
 1. Create an API key in Resolver for Edge. Grant it `read` and `write` on the environments it should manage, and optionally `admin` so it can *view* grants. **Never `reveal`.**
 
    ```

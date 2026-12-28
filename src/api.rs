@@ -789,6 +789,7 @@ pub async fn handle(
             })
         }
         (&Method::POST, ["api", "ui", "login-link"]) if is_cli => crate::ui::mint_login_link(app),
+        (&Method::POST, ["api", "vars", "connect"]) => connect_resolver(app, req, &actor).await,
         (_, ["api", "vars", rest @ ..]) => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             vars_api(app, req, &rest, &qs, &actor).await
@@ -817,7 +818,7 @@ fn not_configured() -> ApiError {
     ApiError::new(
         409,
         "Resolver integration is not configured",
-        "Edge works fully without it. To manage variables centrally, add a [resolver] section (url, api_key_file); see docs/variables.md.",
+        "Edge works fully without it. To manage variables centrally, run `edge vars connect`; see docs/variables.md.",
     )
 }
 
@@ -943,6 +944,50 @@ pub async fn vars_dispatch(
         (&Method::GET, ["grants"]) => Ok(vars::grants(c).await?),
         _ => Err(ApiError::new(404, "no such Variables endpoint", "")),
     }
+}
+
+/// Connect to Resolver. Only for someone on the host (CLI, or the UI over loopback).
+async fn connect_resolver(
+    app: &Arc<App>,
+    req: Request<Incoming>,
+    actor: &str,
+) -> Result<Value, ApiError> {
+    if actor.starts_with("ui-remote:") {
+        return Err(ApiError::new(
+            403,
+            "Resolver can only be connected from the host",
+            "Use `edge ui` over SSH, or `edge vars connect` on the server.",
+        ));
+    }
+    let body: Value = body_json(req).await?;
+    let text = |k: &str| body[k].as_str().unwrap_or("").to_string();
+    let input = crate::vars_connect::Request {
+        url: text("url"),
+        admin_key: text("admin_key"),
+        environments: body["environments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+    };
+    let r = crate::vars_connect::connect(&app.store, input).await;
+    manage::audit(
+        &app.store,
+        actor,
+        "connect resolver",
+        "resolver",
+        &r.as_ref().map(|_| ()),
+    );
+    let mut out = r?;
+    out["applied"] = json!(app.reload().await.map_err(|e| {
+        ApiError::new(
+            500,
+            format!("saved, but the running server could not apply it: {e}"),
+            "Run `edge validate` and check `edge logs`.",
+        )
+    })?);
+    Ok(out)
 }
 
 async fn vars_api(
