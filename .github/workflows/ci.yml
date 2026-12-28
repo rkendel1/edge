@@ -43,6 +43,10 @@ jobs:
       - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
       - name: Browser smoke test of the management UI
         run: node scripts/ui-smoke.mjs target/debug/edge ui-screenshots
+      - name: Install @appport/resolver (configured-state Variables UI)
+        run: npm install -g @appport/resolver@0.4.3
+      - name: Browser test of the Variables screens against a real Resolver
+        run: RESOLVER_BIN="$(command -v resolver)" node scripts/ui-vars-smoke.mjs target/debug/edge ui-screenshots
       - uses: actions/upload-artifact@v4
         if: always()
         with:
