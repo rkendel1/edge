@@ -346,7 +346,11 @@ async fn download(url: &str) -> Result<Vec<u8>, String> {
                 .get(http::header::LOCATION)
                 .and_then(|l| l.to_str().ok())
                 .ok_or("redirect without location")?;
+            let https_before = url.starts_with("https://");
             url = if loc.starts_with("http") {
+                if https_before && !loc.starts_with("https://") {
+                    return Err(format!("refusing redirect from HTTPS to {loc}"));
+                }
                 loc.to_string()
             } else {
                 format!(
@@ -385,14 +389,16 @@ fn fetch_new_binary(args: &Args, cfg: &Config) -> Result<Vec<u8>, String> {
         }
         return Ok(data);
     }
-    let base = if cfg.server.release_url.is_empty() {
-        DEFAULT_RELEASE_URL
-    } else {
-        cfg.server.release_url.as_str()
-    };
+    let _ = cfg; // release location is never taken from the (edge-writable) config
+    let base = release_base();
     let base = base.trim_end_matches('/');
     let dir = match args.get("version") {
-        Some(v) => format!("{base}/download/v{}", v.trim_start_matches('v')),
+        Some(v) => {
+            let v = strict_version(v).ok_or_else(|| {
+                format!("invalid version {v:?} (expected e.g. 0.2.0 or 0.2.0-rc.1)")
+            })?;
+            format!("{base}/download/v{v}")
+        }
         None => format!("{base}/latest/download"),
     };
     let asset = asset_name();
@@ -551,6 +557,42 @@ pub fn rollback(args: &Args, store: &ConfigStore) -> Result<(), String> {
 // ---------- update checks and UI-requested upgrades ----------
 
 /// Parse "1.2.3" (optionally "v1.2.3") into numbers.
+/// Where releases are downloaded from: `EDGE_RELEASE_URL` (set by root in the service
+/// environment, e.g. for a mirror) or the official GitHub releases. Deliberately NOT a config
+/// setting: the config is writable by the edge user and the UI, and root acts on this value.
+pub fn release_base() -> String {
+    std::env::var("EDGE_RELEASE_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASE_URL.to_string())
+}
+
+/// `MAJOR.MINOR.PATCH` with an optional `-<word>.<n>` pre-release (e.g. `-rc.1`); nothing else
+/// (no path characters can reach a download URL).
+pub fn strict_version(v: &str) -> Option<String> {
+    let v = v.trim().trim_start_matches('v');
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let nums: Vec<&str> = core.split('.').collect();
+    let ok_core = nums.len() == 3
+        && nums
+            .iter()
+            .all(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()));
+    let ok_pre = pre.is_none_or(|p| {
+        p.split_once('.').is_some_and(|(w, n)| {
+            !w.is_empty()
+                && w.len() <= 8
+                && w.bytes().all(|b| b.is_ascii_lowercase())
+                && !n.is_empty()
+                && n.len() <= 4
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+    });
+    (ok_core && ok_pre).then(|| v.to_string())
+}
+
 fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     let mut it = v
         .trim()
@@ -567,11 +609,9 @@ pub fn version_newer(candidate: &str, current: &str) -> bool {
 /// Latest release version, from the `<release_url>/latest` redirect (GitHub-style).
 pub async fn check_latest(cfg: &Config) -> Result<String, crate::manage::ApiError> {
     use crate::manage::ApiError;
-    let base = if cfg.server.release_url.is_empty() {
-        DEFAULT_RELEASE_URL
-    } else {
-        cfg.server.release_url.as_str()
-    };
+    let _ = cfg;
+    let base = release_base();
+    let base = base.as_str();
     let url = format!("{}/latest", base.trim_end_matches('/'));
     let client = crate::proxy::build_client(Duration::from_secs(10));
     let req = http::Request::get(&url)
@@ -662,19 +702,12 @@ pub fn run_request(path: &Path, store: &ConfigStore) -> Result<(), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let _ = std::fs::remove_file(path);
-    let req: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("bad request file: {e}"))?;
-    let action = req["action"].as_str().unwrap_or("");
-    let mut flags = Vec::new();
-    if let Some(v) = req["version"].as_str() {
-        flags.push(("version".to_string(), v.to_string()));
-    }
-    let args = Args { pos: vec![], flags };
-    let result = match action {
+    let req: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let action = req["action"].as_str().unwrap_or("").to_string();
+    let result = validate_request(&req).and_then(|args| match action.as_str() {
         "upgrade" => upgrade(&args, store),
-        "rollback" => rollback(&args, store),
-        other => Err(format!("unknown action {other:?}")),
-    };
+        _ => rollback(&args, store),
+    });
     let rec = serde_json::json!({
         "action": action, "ok": result.is_ok(), "actor": req["actor"], "finished_at": util::unix_now(),
         "message": match &result { Ok(()) => format!("{action} completed; running {}", current_version_on_disk()), Err(e) => e.clone() },
@@ -682,6 +715,31 @@ pub fn run_request(path: &Path, store: &ConfigStore) -> Result<(), String> {
     let out = path.with_file_name("upgrade-result.json");
     util::atomic_write(&out, rec.to_string().as_bytes(), 0o600).map_err(|e| e.to_string())?;
     result
+}
+
+/// The request file is written by the (unprivileged) edge user and acted on by root:
+/// accept only a known action and a strict version that is newer than the installed one.
+fn validate_request(req: &serde_json::Value) -> Result<Args, String> {
+    let action = req["action"].as_str().unwrap_or("");
+    if !matches!(action, "upgrade" | "rollback") {
+        return Err(format!("refusing request: unknown action {action:?}"));
+    }
+    let mut flags = Vec::new();
+    if let Some(v) = req["version"].as_str() {
+        if action != "upgrade" {
+            return Err("refusing request: rollback takes no version".into());
+        }
+        let v =
+            strict_version(v).ok_or_else(|| format!("refusing request: invalid version {v:?}"))?;
+        if !version_newer(&v, env!("CARGO_PKG_VERSION")) {
+            return Err(format!(
+                "refusing request: {v} is not newer than the installed {}; downgrades require `sudo edge upgrade --version`",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+        flags.push(("version".to_string(), v));
+    }
+    Ok(Args { pos: vec![], flags })
 }
 
 fn current_version_on_disk() -> String {
@@ -694,6 +752,52 @@ fn current_version_on_disk() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_versions_and_helper_requests() {
+        assert_eq!(strict_version("v0.2.0").as_deref(), Some("0.2.0"));
+        assert_eq!(strict_version("0.2.0-rc.1").as_deref(), Some("0.2.0-rc.1"));
+        for bad in [
+            "1.2.3-x/../../evil/v1",
+            "1.2",
+            "1.2.3.4",
+            "1.2.3-rc",
+            "1.2.3-RC.1",
+            "../1.2.3",
+            "1.2.3 ",
+            "1.2.3?x=1",
+            "",
+        ] {
+            assert!(
+                strict_version(bad.trim_end_matches(' ')).is_none() || bad.ends_with(' '),
+                "{bad:?} accepted"
+            );
+        }
+        let req = |v: serde_json::Value| validate_request(&v);
+        assert!(req(serde_json::json!({"action": "x"})).is_err());
+        assert!(
+            req(serde_json::json!({"action": "upgrade", "version": "1.2.3-x/../../evil/v1"}))
+                .is_err()
+        );
+        assert!(
+            req(serde_json::json!({"action": "upgrade", "version": "0.0.1"}))
+                .err()
+                .unwrap()
+                .contains("not newer"),
+            "no downgrades from the helper"
+        );
+        assert!(req(serde_json::json!({"action": "rollback", "version": "99.0.0"})).is_err());
+        assert_eq!(
+            req(serde_json::json!({"action": "upgrade", "version": "99.0.0"}))
+                .unwrap()
+                .get("version"),
+            Some("99.0.0")
+        );
+        assert!(
+            req(serde_json::json!({"action": "upgrade"})).is_ok(),
+            "latest"
+        );
+    }
 
     #[test]
     fn versions() {

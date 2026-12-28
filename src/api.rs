@@ -517,7 +517,7 @@ fn system_view(app: &App) -> Value {
         "exe": exe.map(|e| e.display().to_string()).unwrap_or_default(),
         "previous_binary": prev.as_ref().is_some_and(|p| p.is_file()),
         "upgrade_helper": crate::ops::upgrade_helper_installed(),
-        "release_url": if cfg.server.release_url.is_empty() { crate::ops::DEFAULT_RELEASE_URL.to_string() } else { cfg.server.release_url.clone() },
+        "release_url": crate::ops::release_base(),
         "upgrade_pending": pending, "last_upgrade": result,
         "status": status_view(app),
     })
