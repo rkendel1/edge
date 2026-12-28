@@ -189,9 +189,7 @@ fn upstream_uri(up: &Upstream, path_and_query: &str) -> Result<Uri, http::Error>
         .scheme(if up.tls { "https" } else { "http" })
         .authority(up.authority())
         .path_and_query(path_and_query)
-        .build()
-        .map_err(Into::into)
-}
+        .build()}
 
 pub async fn forward(ctx: ProxyCtx<'_>, mut req: Request<Incoming>) -> Response<Body> {
     let upgrade = upgrade_protocol(req.headers());

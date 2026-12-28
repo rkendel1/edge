@@ -158,12 +158,12 @@ enum Found {
     File(PathBuf, std::fs::Metadata),
     Redirect(String),
     Listing(PathBuf),
-    NotFound,
+    Missing,
 }
 
 async fn resolve(site: &StaticSite, rel_path: &str, query: Option<&str>) -> Found {
     let Some(segs) = safe_segments(rel_path) else {
-        return Found::NotFound;
+        return Found::Missing;
     };
     let mut path = site.root.clone();
     for s in &segs {
@@ -186,7 +186,7 @@ async fn resolve(site: &StaticSite, rel_path: &str, query: Option<&str>) -> Foun
                     return within_root(site, &path)
                         .await
                         .map(Found::Listing)
-                        .unwrap_or(Found::NotFound);
+                        .unwrap_or(Found::Missing);
                 }
                 _ => None,
             }
@@ -209,9 +209,9 @@ async fn resolve(site: &StaticSite, rel_path: &str, query: Option<&str>) -> Foun
     match found {
         Some((p, m)) => match within_root(site, &p).await {
             Some(p) => Found::File(p, m),
-            None => Found::NotFound,
+            None => Found::Missing,
         },
-        None => Found::NotFound,
+        None => Found::Missing,
     }
 }
 
@@ -293,7 +293,7 @@ pub async fn serve(
                 .expect("valid response");
         }
         Found::Listing(dir) => return listing(&dir, rel_path, method).await,
-        Found::NotFound => return text_response(StatusCode::NOT_FOUND, "not found"),
+        Found::Missing => return text_response(StatusCode::NOT_FOUND, "not found"),
     };
     let mime = mime_for(&path);
     let mtime = mtime_secs(&meta);

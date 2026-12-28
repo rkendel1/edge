@@ -293,7 +293,7 @@ fn cmd_route(args: &Args, store: &ConfigStore) -> Result<(), String> {
             let health = block_on(admin::call(&cfg.admin_socket(), Method::GET, "/health"))
                 .ok()
                 .map(|(_, v)| v);
-            println!("{:<16} {:<44} {:<32} {}", "NAME", "URL", "TARGET", "HEALTH");
+            println!("{:<16} {:<44} {:<32} HEALTH", "NAME", "URL", "TARGET");
             for r in &cfg.routes {
                 let h = health
                     .as_ref()
@@ -471,8 +471,8 @@ fn cmd_cert(args: &Args, store: &ConfigStore) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "{:<36} {:<8} {:<9} {:<22} {}",
-        "DOMAIN", "SOURCE", "STATE", "EXPIRES", "NOTE"
+        "{:<36} {:<8} {:<9} {:<22} NOTE",
+        "DOMAIN", "SOURCE", "STATE", "EXPIRES"
     );
     let now = util::unix_now();
     for c in list {
