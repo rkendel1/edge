@@ -449,7 +449,10 @@ async fn password_login_lockout_settings_and_system() {
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     let sys = json_of(&ui.call("GET", "/api/system", None).await);
     assert_eq!(sys["version"], env!("CARGO_PKG_VERSION"));
-    assert!(sys["status"]["rss_bytes"].as_u64().unwrap_or(0) > 1_000_000, "{sys}");
+    assert!(
+        sys["status"]["rss_bytes"].as_u64().unwrap_or(0) > 1_000_000,
+        "{sys}"
+    );
     assert_eq!(sys["upgrade_helper"], false);
     let r = ui
         .call("POST", "/api/system/upgrade", Some(json!({})))
