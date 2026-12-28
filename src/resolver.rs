@@ -188,7 +188,11 @@ impl ResolverClient {
             .map_err(|e| {
                 ResolverError::local(
                     "UNAVAILABLE",
-                    format!("cannot reach Resolver at {}: {e}", self.cfg.url),
+                    format!(
+                        "cannot reach Resolver at {}: {}",
+                        self.cfg.url,
+                        crate::proxy::error_chain(&e)
+                    ),
                 )
             })?;
         let status = resp.status();
@@ -244,7 +248,11 @@ impl ResolverClient {
         .map_err(|e| {
             ResolverError::local(
                 "UNAVAILABLE",
-                format!("cannot reach Resolver at {}: {e}", self.cfg.url),
+                format!(
+                    "cannot reach Resolver at {}: {}",
+                    self.cfg.url,
+                    crate::proxy::error_chain(&e)
+                ),
             )
         })?;
         let ok = resp.status().is_success();

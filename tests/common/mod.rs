@@ -2,6 +2,7 @@
 //! and real local upstream servers.
 #![allow(dead_code)]
 
+pub mod resolver;
 pub mod tls;
 
 use bytes::Bytes;

@@ -113,7 +113,8 @@ fn status_of(e: &ResolverError) -> &'static str {
     match (e.code.as_str(), e.reason.as_deref().unwrap_or("")) {
         (_, r) if r.contains("revoked") => "revoked",
         ("NOT_FOUND", _) => "missing",
-        ("FORBIDDEN", _) | ("UNAUTHORIZED", _) => "forbidden",
+        ("FORBIDDEN", _) => "forbidden",
+        ("UNAUTHORIZED", _) => "unauthenticated",
         _ => "unavailable",
     }
 }
@@ -250,6 +251,8 @@ pub async fn overview(c: &ResolverClient) -> Result<Value, VarsError> {
                     }
                 }
             }
+            // Invalid credentials are never shown as an empty or partial result.
+            Err(e) if e.code == "UNAUTHORIZED" => return Err(e.into()),
             Err(e) if e.authoritative() => {
                 env_state.insert(
                     env.clone(),

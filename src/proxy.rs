@@ -359,7 +359,7 @@ pub async fn forward(ctx: ProxyCtx<'_>, mut req: Request<Incoming>) -> Response<
     text_response(StatusCode::BAD_GATEWAY, "no upstream available")
 }
 
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub fn error_chain(e: &dyn std::error::Error) -> String {
     let mut s = e.to_string();
     let mut src = e.source();
     while let Some(c) = src {
