@@ -26,8 +26,11 @@ fn sha256(data: &[u8]) -> String {
         .collect()
 }
 
-/// Files to back up: (role, absolute source path).
-fn inventory(store: &ConfigStore) -> Result<(Vec<(String, PathBuf)>, Vec<Value>), String> {
+/// (role, absolute source path) of each file to back up.
+type Inventory = Vec<(String, PathBuf)>;
+
+/// Files to back up, plus what is deliberately excluded (and how to back that up instead).
+fn inventory(store: &ConfigStore) -> Result<(Inventory, Vec<Value>), String> {
     let cfg = store.load()?;
     let state = cfg.state_dir();
     let mut files: Vec<(String, PathBuf)> = vec![("config".into(), store.path.clone())];
