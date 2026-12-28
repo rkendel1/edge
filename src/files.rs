@@ -298,11 +298,12 @@ fn resolve_blocking(
                 continue;
             }
             let side = crate::util::path_with_suffix(&path, &format!(".{ext}"));
-            if let Ok(m) = std::fs::metadata(&side) {
-                if m.is_file() && within_root(&root, &side).is_some() {
-                    chosen = Some((coding, side, m.len()));
-                    break;
-                }
+            if let Ok(m) = std::fs::metadata(&side)
+                && m.is_file()
+                && within_root(&root, &side).is_some()
+            {
+                chosen = Some((coding, side, m.len()));
+                break;
             }
         }
     }
@@ -493,32 +494,32 @@ pub async fn serve(
     let mut start = 0u64;
     let mut len = p.len;
     let mut status = StatusCode::OK;
-    if p.encoding.is_none() {
-        if let Some(rv) = &range_hdr {
-            let if_range_ok = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
-                None => true,
-                Some(v) if v.starts_with('"') || v.starts_with("W/") => v == etag,
-                Some(v) => {
-                    httpdate::parse_http_date(v).ok()
-                        == Some(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime))
+    if p.encoding.is_none()
+        && let Some(rv) = &range_hdr
+    {
+        let if_range_ok = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
+            None => true,
+            Some(v) if v.starts_with('"') || v.starts_with("W/") => v == etag,
+            Some(v) => {
+                httpdate::parse_http_date(v).ok()
+                    == Some(UNIX_EPOCH + std::time::Duration::from_secs(p.mtime))
+            }
+        };
+        if if_range_ok {
+            match parse_range(rv, p.len) {
+                Ok(Some((s, e))) => {
+                    start = s;
+                    len = e - s + 1;
+                    status = StatusCode::PARTIAL_CONTENT;
+                    b = b.header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{}", p.len));
                 }
-            };
-            if if_range_ok {
-                match parse_range(rv, p.len) {
-                    Ok(Some((s, e))) => {
-                        start = s;
-                        len = e - s + 1;
-                        status = StatusCode::PARTIAL_CONTENT;
-                        b = b.header(header::CONTENT_RANGE, format!("bytes {s}-{e}/{}", p.len));
-                    }
-                    Ok(None) => {}
-                    Err(()) => {
-                        return b
-                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                            .header(header::CONTENT_RANGE, format!("bytes */{}", p.len))
-                            .body(empty())
-                            .expect("valid response");
-                    }
+                Ok(None) => {}
+                Err(()) => {
+                    return b
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{}", p.len))
+                        .body(empty())
+                        .expect("valid response");
                 }
             }
         }

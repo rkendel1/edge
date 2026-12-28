@@ -528,12 +528,12 @@ impl Config {
             Err(e) => e,
         };
         for r in &self.routes {
-            if r.tls == TlsMode::Manual && !r.cert_file.is_empty() {
-                if let Err(e) =
+            if r.tls == TlsMode::Manual
+                && !r.cert_file.is_empty()
+                && let Err(e) =
                     crate::certs::load_pem_pair(Path::new(&r.cert_file), Path::new(&r.key_file))
-                {
-                    errs.push(format!("route {:?}: {e}", r.name));
-                }
+            {
+                errs.push(format!("route {:?}: {e}", r.name));
             }
             if r.is_static() && !Path::new(&r.root).is_dir() {
                 errs.push(format!(

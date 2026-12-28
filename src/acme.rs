@@ -380,17 +380,17 @@ async fn run_once(app: &App) -> u64 {
             .certs
             .get(&domain)
             .filter(|c| c.source == CertSource::Acme);
-        if let Some(c) = &current {
-            if !needs_renewal(c.not_after, now, s.renew_before_days) {
-                if st.state != "valid" {
-                    st.state = "valid".into();
-                    st.failures = 0;
-                    st.next_attempt = 0;
-                    save_status(&state_dir, &domain, &st);
-                }
-                app.cert_status.lock().unwrap().insert(domain.clone(), st);
-                continue;
+        if let Some(c) = &current
+            && !needs_renewal(c.not_after, now, s.renew_before_days)
+        {
+            if st.state != "valid" {
+                st.state = "valid".into();
+                st.failures = 0;
+                st.next_attempt = 0;
+                save_status(&state_dir, &domain, &st);
             }
+            app.cert_status.lock().unwrap().insert(domain.clone(), st);
+            continue;
         }
         if st.next_attempt > now {
             next_wake = next_wake.min(st.next_attempt);

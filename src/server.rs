@@ -391,21 +391,20 @@ async fn handle(
     let method = req.method().clone();
     let access_log = rt.config.server.access_log;
 
-    if !is_tls {
-        if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-            if let Some(ka) = app.http01.lock().unwrap().get(token).cloned() {
-                crate::ev!(
-                    Info,
-                    "cert",
-                    None,
-                    "answered ACME HTTP-01 challenge for {host}"
-                );
-                return Response::builder()
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(full(ka))
-                    .expect("valid response");
-            }
-        }
+    if !is_tls
+        && let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+        && let Some(ka) = app.http01.lock().unwrap().get(token).cloned()
+    {
+        crate::ev!(
+            Info,
+            "cert",
+            None,
+            "answered ACME HTTP-01 challenge for {host}"
+        );
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(full(ka))
+            .expect("valid response");
     }
 
     if !rt.config.server.ui_domain.is_empty() && host == rt.config.server.ui_domain {

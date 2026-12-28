@@ -641,13 +641,13 @@ pub fn request_upgrade(
             "Wait for it to finish (see System).",
         ));
     }
-    if let Some(v) = version {
-        if parse_version(v).is_none() {
-            return Err(ApiError::bad(
-                format!("invalid version {v:?}"),
-                "Use a version like 1.2.3.",
-            ));
-        }
+    if let Some(v) = version
+        && parse_version(v).is_none()
+    {
+        return Err(ApiError::bad(
+            format!("invalid version {v:?}"),
+            "Use a version like 1.2.3.",
+        ));
     }
     let req = serde_json::json!({"action": action, "version": version, "actor": actor, "requested_at": util::unix_now()});
     util::atomic_write(&path, req.to_string().as_bytes(), 0o600)

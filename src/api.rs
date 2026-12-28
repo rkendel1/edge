@@ -77,12 +77,13 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -213,11 +214,10 @@ pub fn certs_view(app: &App) -> Value {
                 None => "pending".to_string(),
             };
             let mut hint = cert_hint(&st.last_error, &d, cfg);
-            if let Some(c) = &c {
-                if c.source == CertSource::Manual && c.not_after < now + 14 * 86_400 {
+            if let Some(c) = &c
+                && c.source == CertSource::Manual && c.not_after < now + 14 * 86_400 {
                     hint = "Manual certificate expires within 14 days. Replace cert_file/key_file, then reload; edge does not renew manual certificates.".into();
                 }
-            }
             let routes: Vec<String> = cfg.routes.iter().filter(|r| r.domains.contains(&d)).map(|r| r.name.clone()).collect();
             json!({
                 "domain": d, "source": source, "state": state,
@@ -625,13 +625,13 @@ pub async fn handle(
                 route_terms,
                 text: q(&qs, "q").map(str::to_string),
             };
-            if let Some(c) = &f.category {
-                if !crate::log::CATEGORIES.contains(&c.as_str()) {
-                    return error_response(&ApiError::bad(
-                        format!("unknown log category {c:?}"),
-                        format!("Use one of: {}.", crate::log::CATEGORIES.join(", ")),
-                    ));
-                }
+            if let Some(c) = &f.category
+                && !crate::log::CATEGORIES.contains(&c.as_str())
+            {
+                return error_response(&ApiError::bad(
+                    format!("unknown log category {c:?}"),
+                    format!("Use one of: {}.", crate::log::CATEGORIES.join(", ")),
+                ));
             }
             let wait = q(&qs, "wait")
                 .and_then(|v| v.parse::<u64>().ok())

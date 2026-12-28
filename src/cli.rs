@@ -1061,8 +1061,8 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
             let v = vars_op(store, Method::GET, &[], &[], Value::Null)?;
             let app_f = args.get("app");
             let env_f = args.get("env");
-            if sub == "validate" {
-                if let Some(kf) = args.get("key-file") {
+            if sub == "validate"
+                && let Some(kf) = args.get("key-file") {
                     let usage = "edge vars validate --app A --env E --key-file F";
                     let (app, env) = (need(args, "app", usage)?, need(args, "env", usage)?);
                     let key = std::fs::read_to_string(kf).map_err(|e| format!("{kf}: {e}"))?;
@@ -1076,7 +1076,6 @@ fn cmd_vars(args: &Args, store: &ConfigStore, child: Vec<String>) -> Result<(), 
                     println!("note: {}", t["note"].as_str().unwrap_or(""));
                     return if ok { Ok(()) } else { Err("the application key cannot read every mapped reference".into()) };
                 }
-            }
             for (env, st) in v["environment_state"].as_object().cloned().unwrap_or_default() {
                 if st["status"] != "ok" && env_f.is_none_or(|e| e == env) {
                     eprintln!("warning: environment {env}: {} ({})", st["status"].as_str().unwrap_or(""), st["error"].as_str().unwrap_or(""));
