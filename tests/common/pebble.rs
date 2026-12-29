@@ -62,7 +62,8 @@ pub fn skip_or_fail(test: &str) -> bool {
 }
 
 pub fn wait_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous: with every test binary running at once, a cold start can take over 10 s.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
             return;
@@ -126,6 +127,9 @@ pub fn start_pebble(tag: &str, http_port: u16, tls_port: u16) -> Option<Pebble> 
             .spawn()
             .ok()?,
     );
+    // Pebble resolves challenge names through challtestsrv over TCP: until its DNS port is
+    // open, validation fails with "connection refused" and edge backs off for 60 s.
+    wait_port(dns);
     wait_port(acme);
     wait_port(mgmt);
     wait_port(chall_mgmt);
