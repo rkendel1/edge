@@ -11,15 +11,29 @@ sudo edge env install          # find the files, write /etc/edge-env/env.toml, s
 sudo edge env check            # prove every listed file can be read and rewritten byte for byte
 ```
 
-`install` searches `/etc/boundry`, `/etc/boundry-ci`, `/etc/appboundry-host`, `/etc/appboundry` and `/opt`, plus systemd `EnvironmentFile=` lines and the `env_file:` entries of compose projects. Run `sudo edge env discover` after adding an application. Review the list; it's plain TOML:
+Discovery finds files in three places:
+
+- the `EnvironmentFile=` lines of systemd units in `/etc/systemd/system`, with `systemctl try-restart <unit>` as the apply command (none for `Type=oneshot` units, whose restart would run the job);
+- the `env_file:` entries and `.env` of running compose projects, with `docker compose … up -d --no-build` as the apply command;
+- `*.env` and `env` files under the search directories: `/opt` and `/srv` by default, up to six directory levels below each, skipping `node_modules`, `.git`, `releases` and backup copies.
+
+If your applications keep env files elsewhere (for example under `/etc/<stack>`), name those directories once with `--root`; they are recorded as `roots` in `env.toml` and searched by every later `discover`. When `roots` is set, it replaces the default search directories.
+
+```
+sudo edge env install --root /etc/mystack --root /opt
+```
+
+Run `sudo edge env discover` after adding an application. Review the list; it's plain TOML:
 
 ```toml
+roots = ["/etc/mystack", "/opt"]
+
 [[file]]
-name = "boundry-portal"
-path = "/etc/boundry/secrets/portal.env"
-stack = "boundry"
-apply = ["docker", "compose", "-p", "portal", "--project-directory", "/opt/boundry/portal", "-f", "/opt/boundry/portal/compose.yml", "up", "-d", "--no-build"]
-apply_dir = "/opt/boundry/portal"
+name = "mystack-secrets-portal"
+path = "/etc/mystack/secrets/portal.env"
+stack = "mystack"
+apply = ["docker", "compose", "-p", "portal", "--project-directory", "/opt/mystack/portal", "-f", "/opt/mystack/portal/compose.yml", "up", "-d", "--no-build"]
+apply_dir = "/opt/mystack/portal"
 read_only = false
 ```
 
@@ -27,13 +41,13 @@ read_only = false
 
 ```
 sudo edge env list
-sudo edge env show boundry-portal                  # names only
-sudo edge env get boundry-portal SOME_KEY
-printf '%s' "$VALUE" | sudo edge env set boundry-portal SOME_KEY
-sudo edge env apply boundry-portal --dry-run       # show the command
-sudo edge env apply boundry-portal
-sudo edge env history boundry-portal
-sudo edge env restore boundry-portal <ID>
+sudo edge env show mystack-secrets-portal                  # names only
+sudo edge env get mystack-secrets-portal SOME_KEY
+printf '%s' "$VALUE" | sudo edge env set mystack-secrets-portal SOME_KEY
+sudo edge env apply mystack-secrets-portal --dry-run       # show the command
+sudo edge env apply mystack-secrets-portal
+sudo edge env history mystack-secrets-portal
+sudo edge env restore mystack-secrets-portal <ID>
 ```
 
 Saving a variable changes the file only. Programs read environment files when they start, so **apply** to restart what reads it.

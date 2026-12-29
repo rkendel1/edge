@@ -82,15 +82,15 @@ mod tests {
     #[test]
     fn disguised_paths_normalize() {
         for p in [
-            "/_appboundry/admin",
-            "/_appboundry/%61dmin",
-            "//_appboundry//admin",
-            "/x/../_appboundry/admin",
-            "/x/%2e%2E/_appboundry/admin",
-            "/./_appboundry/./admin",
-            "/x%2F..%2F_appboundry%2Fadmin",
+            "/_internal/admin",
+            "/_internal/%61dmin",
+            "//_internal//admin",
+            "/x/../_internal/admin",
+            "/x/%2e%2E/_internal/admin",
+            "/./_internal/./admin",
+            "/x%2F..%2F_internal%2Fadmin",
         ] {
-            assert_eq!(match_key(&clean(p)), "/_appboundry/admin", "{p}");
+            assert_eq!(match_key(&clean(p)), "/_internal/admin", "{p}");
         }
     }
 

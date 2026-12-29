@@ -424,6 +424,20 @@ async fn remote_ui_requires_https_domain_and_password() {
         audit.contains("ui-remote:") && audit.contains("REJECTED"),
         "{audit}"
     );
+    // Environment files (every secret on the host) are never available to a remote session,
+    // whether or not the helper runs.
+    let (st, _, body) = tls_request(
+        edge.https_port,
+        domain,
+        &root,
+        "GET",
+        "/api/env",
+        &[("cookie", sid)],
+        "",
+    )
+    .await;
+    assert_eq!(st, 403, "{body}");
+    assert!(body.contains("not available to remote sessions"), "{body}");
     // A remote session is not valid on the local listener (and vice versa).
     let r = request(
         edge.ui_port,

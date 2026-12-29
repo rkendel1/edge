@@ -16,7 +16,7 @@ That's the whole setup:
 - The certificate renews automatically.
 - The configuration survives restarts and upgrades.
 
-> **Status:** v0.1, pre-release. Everything below is implemented and covered by automated tests unless marked otherwise. [BACKLOG.md](BACKLOG.md) is the authoritative list of what is verified, partial, deferred or unsupported, with evidence.
+> **Status:** 0.2.0 release candidate (`0.2.0-rc.5`), not yet tagged. Everything below is implemented and covered by automated tests unless marked otherwise. [BACKLOG.md](BACKLOG.md) is the authoritative list of what is verified, partial, deferred or unsupported, with evidence.
 
 ## Quick start
 
@@ -57,14 +57,17 @@ Try the Let's Encrypt staging CA first with `sudo edge install --staging`, to av
 | Operations | Zero-downtime config reload, graceful shutdown, versioned config with rollback, audit trail, health/status/logs, verified binary upgrade with automatic rollback, systemd hardening |
 | Management | CLI and embedded web UI over the **same** management API; the UI listens on localhost only, needs authentication, and allows remote access only through an explicit HTTPS domain plus a password |
 | Variables (optional) | Central per-application, per-environment variable mappings stored in [@appport/resolver](https://github.com/rkendel1/resolver): browse, set, history, rollback, secret rotation and permission tests. Values and secrets never pass through Edge's UI, logs or storage. Edge works fully without it ([docs/variables.md](docs/variables.md)) |
+| Environment files (optional) | Read and change the host's `.env` files from the CLI or UI through a separate, opt-in root helper with a root-owned allowlist, stale-write refusal, backups and audit; found through systemd units, compose projects and configurable search directories. Values do pass through Edge here, so it is off unless installed ([docs/environment.md](docs/environment.md)) |
 
 ## Management UI
 
-The UI is compiled into the binary: plain HTML, CSS and JavaScript, with no Node.js on the server. It covers six screens:
+The UI is compiled into the binary: plain HTML, CSS and JavaScript, with no Node.js on the server. It covers eight screens:
 
 - **Overview:** health, version, uptime, CPU and memory, routes, upstreams, certificates, recent errors and events.
 - **Routes:** add, edit, enable, disable, remove and connectivity-test routes, and view each route's logs.
 - **Certificates:** issuer, expiry, renewal attempts, errors with concrete fixes, and retry.
+- **Variables:** Resolver mappings per application and environment, when `[resolver]` is configured.
+- **Environment:** the host's `.env` files, when the root helper is installed; never over a remote session.
 - **Logs:** live, with filters by level, category, route and text.
 - **Settings:** common settings as a form, plus a validated config editor, history with restore, and the audit trail.
 - **System:** version and build, resources, update check, upgrade and rollback.
@@ -94,7 +97,7 @@ These are numbers from one machine, not universal claims. Run `bench/run.sh` on 
 - [CLI reference](docs/cli.md)
 - [Management UI](docs/management-ui.md)
 - [Variables via @appport/resolver (optional)](docs/variables.md)
-- [Environment files](docs/environment.md)
+- [Environment files (optional root helper)](docs/environment.md)
 - [Operations and troubleshooting](docs/OPERATIONS.md)
 - [Backup and restore](docs/BACKUP-RESTORE.md)
 - [Security](docs/SECURITY.md)

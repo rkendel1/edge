@@ -252,7 +252,7 @@ Two clean `cargo zigbuild --locked --release --target x86_64-unknown-linux-musl`
 | ID | Item | Why deferred |
 |---|---|---|
 | D-01 | HTTP/3 (QUIC) | Adds quinn/h3 and substantial binary size. HTTP/2 covers the target workloads. Revisit after real-world use. |
-| D-02 | DNS-01 / wildcard ACME | Needs a DNS provider API per vendor, which means plugin-like surface area. Manual wildcard certificates are supported. |
+| D-02 | DNS-01 through providers other than Cloudflare | Each provider is its own API, which means plugin-like surface area. Cloudflare DNS-01 and wildcards are implemented (B-1105). |
 | D-04 | Zero-downtime *binary* upgrade (socket handoff) | Config reloads are already zero-downtime. A binary restart drains gracefully but briefly refuses new connections. |
 | D-05 | Automatic domains (sslip.io-style) for domain-less `expose` | Depends on a third-party DNS service and shared rate limits. |
 | D-06 | Compressing proxied responses | Most apps compress themselves. It adds CPU and buffering risk. |
@@ -300,5 +300,14 @@ Plugin ecosystem, cloud control plane, hosted SaaS, Kubernetes orchestration, a 
 |---|---|---|---|---|
 | B-1201 | P0 | Byte-preserving `.env` parser and editor | done | `envfile::tests` |
 | B-1202 | P0 | Root helper with allowlist, stale-write refusal, backups, audit (ADR-0004) | done | `tests/env.rs` |
-| B-1203 | P0 | CLI, API and Environment screen | done-weak | CLI and API in `tests/env.rs`; the screen was driven once in Chromium, not yet in `ui-smoke.mjs`. Remote-session refusal has no test. |
+| B-1203 | P0 | CLI, API and Environment screen | done-weak | CLI and API in `tests/env.rs`; remote-session refusal in `tests/acme.rs` (`remote_ui_requires_https_domain_and_password`). The screen was driven once in Chromium, not yet in `ui-smoke.mjs`. |
 | B-1204 | P0 | Discovery of files and apply commands | done-weak | Parsing is unit-tested; apply commands have not been run against a real host. |
+| B-1205 | P0 | No host-specific discovery defaults: `/opt` and `/srv`, plus systemd and compose; other directories as `roots` in `env.toml` (`--root` is recorded) | done | `tests/env.rs` `discover_remembers_roots`. Hosts that relied on the old `/etc/<stack>` defaults add them once as `roots`. |
+
+## M13: authority fixes found by code review
+
+| ID | P | Item | Status | Evidence |
+|---|---|---|---|---|
+| B-1301 | P0 | Remote UI sessions could repoint `[resolver]` or move `state_dir` (guard matched only `ui:`); now only `cli`/`cli-offline` may | done | `manage::tests::only_the_host_operator_moves_state_or_resolver`, `tests/acme.rs` remote case |
+| B-1302 | P0 | `dns_api_token_file` is host-operator only: the UI could make Edge send any file it can read to Cloudflare as a bearer token | done | same unit test |
+| B-1303 | P1 | Secret locations of pruned config versions are kept in `history/secret-paths`, so ageing a key's location out of the 50-version history and restarting cannot make it servable | done | `config::tests::pruned_history_keeps_secret_locations` |
