@@ -6,13 +6,9 @@ use std::process::Command;
 
 use crate::envagent::{Config, Entry};
 
-pub const DEFAULT_ROOTS: [&str; 5] = [
-    "/etc/boundry",
-    "/etc/boundry-ci",
-    "/etc/appboundry-host",
-    "/etc/appboundry",
-    "/opt",
-];
+/// Searched when env.toml lists no `roots`. Files under /etc are found through the systemd
+/// units and compose projects that read them; list other directories as `roots`.
+pub const DEFAULT_ROOTS: [&str; 2] = ["/opt", "/srv"];
 
 pub fn is_env_file(name: &str) -> bool {
     (name.ends_with(".env") || name == "env")
@@ -168,7 +164,7 @@ fn slug(path: &Path, taken: &[Entry]) -> (String, String) {
     let parts: Vec<String> = path
         .components()
         .filter_map(|c| c.as_os_str().to_str())
-        .filter(|c| !["/", "etc", "opt", "deploy", "hetzner"].contains(c))
+        .filter(|c| !["/", "etc", "opt", "srv"].contains(c))
         .map(|c| {
             c.to_ascii_lowercase()
                 .chars()

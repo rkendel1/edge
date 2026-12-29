@@ -154,3 +154,38 @@ fn reads_writes_and_refuses_stale_changes() {
     drop(edge);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Directories given with `--root` are recorded in env.toml and searched again by later runs;
+/// nothing outside them (and systemd/compose) is assumed about the host's layout.
+#[test]
+fn discover_remembers_roots() {
+    let dir = std::path::PathBuf::from(format!("/tmp/edge-envroots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let stack = dir.join("apps/shop");
+    std::fs::create_dir_all(&stack).unwrap();
+    write_file(&stack.join("app.env"), b"A=1\n");
+    let config = dir.join("env.toml");
+    let discover = |extra: &[&str]| -> String {
+        let o = Command::new(BIN)
+            .args(["env", "discover", "--env-config"])
+            .arg(&config)
+            .args(extra)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).to_string();
+        assert!(o.status.success(), "{text}");
+        text
+    };
+    let root = dir.join("apps").display().to_string();
+    let out = discover(&["--root", &root]);
+    assert!(out.contains("1 new"), "{out}");
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains(&format!("roots = [\"{root}\"]")), "{saved}");
+    assert!(saved.contains("name = \"tmp-edge-envroots"), "{saved}");
+
+    // A file that appears later is found without repeating --root.
+    write_file(&stack.join("worker.env"), b"B=2\n");
+    let out = discover(&[]);
+    assert!(out.contains("1 new, 2 listed"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

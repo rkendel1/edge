@@ -84,6 +84,7 @@ Connects the Variables feature to an @appport/resolver instance. Omit it and not
 | `environments` | `["dev", "staging", "prod"]` | Environments shown side by side, each a reference namespace (`ref://<env>/…`) |
 | `vars_prefix` | `vars` | Mappings live at `ref://<env>/<vars_prefix>/<application>` |
 | `timeout_secs` | 10 | Per-call timeout (1–120) |
+| `ca_file` | none | PEM file of CA certificates to trust *instead of* the public roots, for a Resolver with a private-CA certificate. Only for an `https://` url; verification is never disabled. |
 
 ## `[[route]]`
 

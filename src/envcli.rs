@@ -61,10 +61,17 @@ fn discover(args: &Args) -> Result<(), String> {
     } else {
         Config::default()
     };
-    let mut roots: Vec<PathBuf> = args.all("root").into_iter().map(PathBuf::from).collect();
-    if roots.is_empty() {
-        roots = envdiscover::DEFAULT_ROOTS.map(PathBuf::from).to_vec();
+    // `--root` is remembered in env.toml, so a later discover (or install) searches it too.
+    for r in args.all("root") {
+        if !cfg.roots.contains(&r) {
+            cfg.roots.push(r);
+        }
     }
+    let roots: Vec<PathBuf> = if cfg.roots.is_empty() {
+        envdiscover::DEFAULT_ROOTS.map(PathBuf::from).to_vec()
+    } else {
+        cfg.roots.iter().map(PathBuf::from).collect()
+    };
     let added = envdiscover::discover(&mut cfg, &roots, Path::new("/etc/systemd/system"));
     for p in &added {
         println!("+ {}", printable(p));

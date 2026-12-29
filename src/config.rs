@@ -108,7 +108,8 @@ pub struct ServerConfig {
     /// Extra PEM root certificate trusted for the ACME server (test CAs such as Pebble).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub acme_ca_root: String,
-    /// "auto" (HTTP-01, then TLS-ALPN-01 on retry), "http-01", or "tls-alpn-01".
+    /// "auto" (HTTP-01, then TLS-ALPN-01 on retry), "http-01", "tls-alpn-01", or "dns-01"
+    /// (needs `dns_provider`). Wildcard names always use DNS-01.
     pub acme_challenge: String,
     /// Renew certificates this many days before expiry.
     pub renew_before_days: u32,
@@ -675,7 +676,8 @@ impl Config {
 
     /// Paths holding Edge's own secrets or state (canonicalized). Every path seen is also
     /// remembered for the life of the process, so removing a manual-TLS route and then serving
-    /// its key directory in a second step is still refused.
+    /// its key directory in a second step is still refused. Across restarts, config history
+    /// and its pruned record (`history/secret-paths`) keep them (`remember_history_secrets`).
     pub fn secret_paths(&self) -> Vec<PathBuf> {
         let mut v = vec![canon(&self.state_dir())];
         if !self.server.dns_api_token_file.is_empty() {
@@ -760,8 +762,12 @@ fn known_secret_paths() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Remember the secret paths of every archived config version (called at server start).
+/// Remember the secret paths of every archived config version, including pruned ones
+/// (called at server start).
 pub fn remember_history_secrets(store: &ConfigStore) {
+    if let Ok(mut known) = KNOWN_SECRETS.lock() {
+        known.extend(store.pruned_secret_paths());
+    }
     for h in store.history() {
         if let Ok(c) = std::fs::read_to_string(&h.path)
             .map_err(|e| e.to_string())
@@ -1047,9 +1053,50 @@ impl ConfigStore {
         out
     }
 
+    /// Secret paths of pruned versions, kept so that ageing a key's location out of history
+    /// (then restarting) cannot make it servable. One canonical path per line.
+    fn pruned_secrets_path(&self) -> PathBuf {
+        self.history_dir().join("secret-paths")
+    }
+
+    pub fn pruned_secret_paths(&self) -> Vec<PathBuf> {
+        fs::read_to_string(self.pruned_secrets_path())
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
     fn prune_history(&self) {
-        for old in self.history().into_iter().skip(HISTORY_KEEP) {
-            let _ = fs::remove_file(old.path);
+        let old: Vec<HistoryEntry> = self.history().into_iter().skip(HISTORY_KEEP).collect();
+        if old.is_empty() {
+            return;
+        }
+        let mut keep: std::collections::BTreeSet<PathBuf> =
+            self.pruned_secret_paths().into_iter().collect();
+        let before = keep.len();
+        for h in &old {
+            if let Ok(c) = fs::read_to_string(&h.path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| Config::parse(&t))
+            {
+                keep.extend(c.secret_paths());
+            }
+        }
+        if keep.len() != before {
+            let mut text = String::new();
+            for p in &keep {
+                text.push_str(&p.to_string_lossy());
+                text.push('\n');
+            }
+            // Without the record, the versions stay: a location is never forgotten.
+            if util::atomic_write(&self.pruned_secrets_path(), text.as_bytes(), 0o644).is_err() {
+                return;
+            }
+        }
+        for h in old {
+            let _ = fs::remove_file(h.path);
         }
     }
 
@@ -1113,6 +1160,43 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         (ConfigStore::new(dir.join("edge.toml")), dir)
+    }
+
+    /// A key location that ages out of history is still refused as a static root after a
+    /// restart (where only history and the pruned record are left to remember it).
+    #[test]
+    fn pruned_history_keeps_secret_locations() {
+        let (s, dir) = tmp_store("prune");
+        let keys = dir.join("keys");
+        fs::create_dir_all(&keys).unwrap();
+        let token = keys.join("cf.token");
+        fs::write(&token, "t").unwrap();
+        let mut cfg = Config::default();
+        cfg.server.state_dir = dir.join("state").display().to_string();
+        cfg.server.dns_provider = "cloudflare".into();
+        cfg.server.dns_api_token_file = token.display().to_string();
+        s.write_new(&cfg).unwrap();
+        cfg.server.dns_provider.clear();
+        cfg.server.dns_api_token_file.clear();
+        for i in 0..=HISTORY_KEEP {
+            cfg.server.renew_before_days = 10 + i as u32;
+            s.write_new(&cfg).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(s.history().len(), HISTORY_KEEP);
+        assert!(
+            s.history()
+                .iter()
+                .all(|h| !fs::read_to_string(&h.path).unwrap().contains("cf.token")),
+            "the version naming the token was pruned"
+        );
+        assert!(s.pruned_secret_paths().contains(&canon(&token)));
+        // What a restart does: only durable records are consulted.
+        KNOWN_SECRETS.lock().unwrap().clear();
+        remember_history_secrets(&s);
+        let why = cfg.sensitive_static_root(&keys).expect("refused");
+        assert!(why.contains("cf.token"), "{why}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

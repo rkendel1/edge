@@ -430,10 +430,16 @@ pub fn update_settings(
 }
 
 /// Only the host operator (the CLI over the admin socket, or offline) may repoint Edge's
-/// Resolver credentials or move its state. Allowlisted, so every web session (local `ui:`,
+/// credentials (Resolver, DNS API token) or move its state. Allowlisted, so every web session (local `ui:`,
 /// remote `ui-remote:`) and any actor added later is refused by default.
 fn is_host_operator(actor: &str) -> bool {
     matches!(actor, "cli" | "cli-offline")
+}
+
+fn operator_only_changed(a: &Config, b: &Config) -> bool {
+    a.resolver != b.resolver
+        || a.server.state_dir != b.server.state_dir
+        || a.server.dns_api_token_file != b.server.dns_api_token_file
 }
 
 /// Replace the whole config file text (advanced editor). Validated like every other change.
@@ -442,10 +448,11 @@ pub fn replace_config_text(store: &ConfigStore, text: &str, actor: &str) -> Resu
         let new = Config::parse(text)
             .map_err(|e| ApiError::bad(e, "Nothing was changed. Fix the TOML and save again."))?;
         store.update(|cfg| {
-            // The web UI must not repoint Edge's Resolver credentials (exfiltrating its key) or
-            // move its state (redirecting the audit trail): those are host-operator changes.
-            if !is_host_operator(actor) && (new.resolver != cfg.resolver || new.server.state_dir != cfg.server.state_dir) {
-                return Err("the [resolver] section and server.state_dir can only be changed by the host operator (edit the file as root, then edge reload)".into());
+            // The web UI must not repoint Edge's credentials (the Resolver key to another host,
+            // or any file Edge can read sent to Cloudflare as the DNS token) or move its state
+            // (redirecting the audit trail): those are host-operator changes.
+            if !is_host_operator(actor) && operator_only_changed(cfg, &new) {
+                return Err("the [resolver] section, server.state_dir and server.dns_api_token_file can only be changed by the host operator (edit the file as root, then edge reload)".into());
             }
             *cfg = new.clone();
             check_deep(cfg)
@@ -459,8 +466,8 @@ pub fn rollback(store: &ConfigStore, id: Option<&str>, actor: &str) -> Result<St
     let operator = is_host_operator(actor);
     let r = store
         .rollback_checked(id, |current, candidate| {
-            if !operator && (candidate.resolver != current.resolver || candidate.server.state_dir != current.server.state_dir) {
-                return Err("this version has a different [resolver] section or server.state_dir; only the host operator can restore it (sudo edge config rollback)".into());
+            if !operator && operator_only_changed(current, candidate) {
+                return Err("this version has a different [resolver] section, server.state_dir or server.dns_api_token_file; only the host operator can restore it (sudo edge config rollback)".into());
             }
             // Old versions are held to today's rules (e.g. no static root over Edge's keys).
             check_deep(candidate)
@@ -622,7 +629,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Repointing [resolver] or state_dir is for the host operator only. Every web session
+    /// Repointing [resolver], state_dir or dns_api_token_file is for the host operator only. Every web session
     /// (local and remote) and any unknown actor is refused, through the editor and rollback.
     #[test]
     fn only_the_host_operator_moves_state_or_resolver() {
@@ -633,7 +640,16 @@ mod tests {
         let resolver = format!(
             "{text}\n[resolver]\nurl = \"https://attacker.example.net\"\napi_key_file = \"resolver.key\"\nenvironments = [\"prod\"]\n"
         );
-        for changed in [&moved, &resolver] {
+        // Any file Edge can read would be sent to Cloudflare as a bearer token.
+        let token = text.replacen(
+            "[server]\n",
+            &format!(
+                "[server]\ndns_provider = \"cloudflare\"\ndns_api_token_file = \"{}\"\n",
+                dir.join("state/resolver.key").display()
+            ),
+            1,
+        );
+        for changed in [&moved, &resolver, &token] {
             assert_ne!(*changed, text, "test must change something");
             for actor in ["ui:abc", "ui-remote:abc", "ui-remote", "agent", ""] {
                 let e = replace_config_text(&s, changed, actor).unwrap_err();

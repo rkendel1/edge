@@ -123,6 +123,21 @@ Skips the backoff and tries to obtain the certificate now.
 
 `edge vars status | list | inspect | set | unset | history | rollback | validate | export | exec | refs | target | rotate | grants`. `edge vars exec` takes `--resolver-url URL` and `--ca-file PEM` to pin the Resolver; they are required when the caller does not own the config file (see [RESOLVER-INTEGRATION.md](RESOLVER-INTEGRATION.md)). These never print values or secrets. The full guide is [variables.md](variables.md). Commands go through the running server's API, or call Resolver directly with the same operations when the server isn't running.
 
+## Environment files (optional root helper)
+
+The host's `.env` files, through `edge-env.service` (ADR-0004). All need root; values are read from stdin and printed only by `get`. See [environment.md](environment.md).
+
+| Command | What it does |
+|---|---|
+| `edge env install [--root DIR]…` | Discover the files, write `/etc/edge-env/env.toml`, install and start `edge-env.service`. |
+| `edge env discover [--root DIR]… [--dry-run]` | Add newly appeared files to `env.toml`. `--root` directories are recorded in its `roots` and searched again next time. |
+| `edge env check` | Prove every listed file can be read and rewritten byte for byte. Prints no values. |
+| `edge env list` / `edge env show <file>` | The listed files / the variable names in one file. |
+| `edge env get <file> <NAME>` | Print one value (recorded in the audit log). |
+| `edge env set <file> <NAME>` / `edge env unset <file> <NAME>` | Change one variable; `set` reads the value from stdin. |
+| `edge env history <file>` / `edge env restore <file> <ID>` | Earlier versions of the file, and restoring one. |
+| `edge env apply <file> [--dry-run]` | Run the file's apply command, so what reads it restarts. |
+
 ## Management UI
 
 | Command | What it does |

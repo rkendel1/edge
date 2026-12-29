@@ -30,6 +30,10 @@ pub fn socket_path() -> PathBuf {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Extra directories `edge env discover` searches (besides systemd units and compose
+    /// projects). Empty = the generic defaults. `--root` adds to this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
     #[serde(default, rename = "file")]
     pub files: Vec<Entry>,
 }
