@@ -100,7 +100,7 @@ Tests: `tests/root_hardening.rs` (run as real root in CI) and unit tests in `src
 - **DNS rebinding:** the `Host` header must be the UI's own address (or `ui_domain`); anything else gets 421.
 - **Response headers:** `Content-Security-Policy: default-src 'self'` (no inline script or style), `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, and `no-store` for API responses.
 - **What the UI can't change:**
-  - The `[resolver]` section and `server.state_dir`, through the config editor or a config rollback. Otherwise a session could point Edge's Resolver key at another server, or redirect the audit trail.
+  - The `[resolver]` section and `server.state_dir`, through the config editor or a config rollback, from any UI session, local or remote. Only the CLI (`cli` over the admin socket, or `cli-offline`) may change them; every other actor is refused by default. Otherwise a session could point Edge's Resolver key at another server, or redirect the audit trail.
   - Binary rollback.
   - Old configuration versions are restored under today's rules.
 
@@ -146,7 +146,7 @@ Each found real problems in the previous round's fixes; all were fixed and cover
 | C1 | Critical | Root upgrade helper downloaded from a URL in the edge-writable config and ran the binary: UI admin or edge user → root. Later bypasses: rollback to a pre-fix binary, "latest" downgrade, a symlinked config quoted in the result file. | **Fixed** (all variants; tests in `src/ops.rs`) |
 | C2 | Critical | Root CLI followed symlinks and chowned files in edge-owned directories. Later bypasses: planted directory links, backups readable by the service, root reading the config. | **Fixed** by privilege separation (`tests/root_hardening.rs`) |
 | H1 | High | `edge install` recursively chowned a path from the config. | **Fixed**: fixed paths only, no-follow walk, hard links refused |
-| H2 | High | UI admin could serve Edge's state (keys, password hash) via a static route, or repoint `[resolver]` to collect Edge's key. Later bypasses: root swap, a two-step route change, config rollback. | **Fixed** (`tests/review_fixes.rs`) |
+| H2 | High | UI admin could serve Edge's state (keys, password hash) via a static route, or repoint `[resolver]` to collect Edge's key. Later bypasses: root swap, a two-step route change, config rollback, and (found 2026-12-29) a remote `ui_domain` session, which the `ui:`-prefix check did not match. | **Fixed**: the guard now allows only the CLI actors (`tests/review_fixes.rs`; remote case in `tests/acme.rs`, `manage::tests`) |
 | H3 | High | A mapping could set `LD_PRELOAD`, `NODE_OPTIONS`, … to run code in applications. | **Mitigated**: deny-list enforced on write and in exec. Residual risk accepted, see below |
 | H4 | High | `vars exec` needed Edge's own key. Later bypasses: an edge-writable Resolver URL and an ownership race. | **Fixed**: app key only, pinning, single-open read (reviewer's exploit re-tested) |
 | M1 | Medium | Restore wrote wherever the manifest said. Later bypass: the allowlist was derived from the backup itself. | **Fixed** |

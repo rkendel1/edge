@@ -429,6 +429,13 @@ pub fn update_settings(
     audited(store, actor, "update settings", "server", r)
 }
 
+/// Only the host operator (the CLI over the admin socket, or offline) may repoint Edge's
+/// Resolver credentials or move its state. Allowlisted, so every web session (local `ui:`,
+/// remote `ui-remote:`) and any actor added later is refused by default.
+fn is_host_operator(actor: &str) -> bool {
+    matches!(actor, "cli" | "cli-offline")
+}
+
 /// Replace the whole config file text (advanced editor). Validated like every other change.
 pub fn replace_config_text(store: &ConfigStore, text: &str, actor: &str) -> Result<(), ApiError> {
     let r = (|| {
@@ -437,7 +444,7 @@ pub fn replace_config_text(store: &ConfigStore, text: &str, actor: &str) -> Resu
         store.update(|cfg| {
             // The web UI must not repoint Edge's Resolver credentials (exfiltrating its key) or
             // move its state (redirecting the audit trail): those are host-operator changes.
-            if actor.starts_with("ui:") && (new.resolver != cfg.resolver || new.server.state_dir != cfg.server.state_dir) {
+            if !is_host_operator(actor) && (new.resolver != cfg.resolver || new.server.state_dir != cfg.server.state_dir) {
                 return Err("the [resolver] section and server.state_dir can only be changed by the host operator (edit the file as root, then edge reload)".into());
             }
             *cfg = new.clone();
@@ -449,10 +456,10 @@ pub fn replace_config_text(store: &ConfigStore, text: &str, actor: &str) -> Resu
 }
 
 pub fn rollback(store: &ConfigStore, id: Option<&str>, actor: &str) -> Result<String, ApiError> {
-    let ui = actor.starts_with("ui:");
+    let operator = is_host_operator(actor);
     let r = store
         .rollback_checked(id, |current, candidate| {
-            if ui && (candidate.resolver != current.resolver || candidate.server.state_dir != current.server.state_dir) {
+            if !operator && (candidate.resolver != current.resolver || candidate.server.state_dir != current.server.state_dir) {
                 return Err("this version has a different [resolver] section or server.state_dir; only the host operator can restore it (sudo edge config rollback)".into());
             }
             // Old versions are held to today's rules (e.g. no static root over Edge's keys).
@@ -612,6 +619,45 @@ mod tests {
         assert!(replace_config_text(&s, "[[route]]\nname = \"x\"\n", "t").is_err());
         assert!(replace_config_text(&s, "not toml [", "t").is_err());
         assert_eq!(std::fs::read(&s.path).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Repointing [resolver] or state_dir is for the host operator only. Every web session
+    /// (local and remote) and any unknown actor is refused, through the editor and rollback.
+    #[test]
+    fn only_the_host_operator_moves_state_or_resolver() {
+        let (s, dir) = store("operator");
+        let text = std::fs::read_to_string(&s.path).unwrap();
+        let old = dir.join("state").display().to_string();
+        let moved = text.replace(&old, &dir.join("elsewhere").display().to_string());
+        let resolver = format!(
+            "{text}\n[resolver]\nurl = \"https://attacker.example.net\"\napi_key_file = \"resolver.key\"\nenvironments = [\"prod\"]\n"
+        );
+        for changed in [&moved, &resolver] {
+            assert_ne!(*changed, text, "test must change something");
+            for actor in ["ui:abc", "ui-remote:abc", "ui-remote", "agent", ""] {
+                let e = replace_config_text(&s, changed, actor).unwrap_err();
+                assert!(e.error.contains("host operator"), "{actor}: {e}");
+                assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text, "{actor}");
+            }
+        }
+        // The operator can, and the previous version is then in history.
+        replace_config_text(&s, &moved, "cli").unwrap();
+        assert!(
+            !std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains(&format!("\"{old}\""))
+        );
+        for actor in ["ui:abc", "ui-remote:abc"] {
+            let e = rollback(&s, None, actor).unwrap_err();
+            assert!(e.error.contains("host operator"), "{actor}: {e}");
+        }
+        rollback(&s, None, "cli-offline").unwrap();
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains(&format!("\"{old}\""))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

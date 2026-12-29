@@ -355,6 +355,10 @@ async fn remote_ui_requires_https_domain_and_password() {
     )
     .await;
     assert_eq!(st, 200, "{body}");
+    let csrf = serde_json::from_str::<serde_json::Value>(&body).unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let cookie = h["set-cookie"].to_str().unwrap().to_string();
     assert!(
         cookie.contains("Secure")
@@ -381,6 +385,44 @@ async fn remote_ui_requires_https_domain_and_password() {
     assert!(
         !body.contains("PRIVATE KEY"),
         "private keys are never exposed"
+    );
+    // A password over the internet must not be enough to repoint Edge's Resolver credentials
+    // (sending its key to another host) or move its state: those are host-operator changes.
+    let before = std::fs::read_to_string(&edge.config).unwrap();
+    let state_dir = before
+        .lines()
+        .find(|l| l.trim_start().starts_with("state_dir"))
+        .expect("test config names state_dir")
+        .to_string();
+    for changed in [
+        format!(
+            "{before}\n[resolver]\nurl = \"https://attacker.example.net\"\napi_key_file = \"resolver.key\"\nenvironments = [\"prod\"]\n"
+        ),
+        before.replace(&state_dir, "state_dir = \"/tmp/edge-elsewhere\""),
+    ] {
+        assert_ne!(changed, before, "test must change something");
+        let (st, _, body) = tls_request(
+            edge.https_port,
+            domain,
+            &root,
+            "PUT",
+            "/api/config",
+            &[
+                ("cookie", sid),
+                ("x-edge-csrf", &csrf),
+                ("content-type", "application/json"),
+            ],
+            &serde_json::json!({ "text": changed }).to_string(),
+        )
+        .await;
+        assert_eq!(st, 400, "{body}");
+        assert!(body.contains("host operator"), "{body}");
+        assert_eq!(std::fs::read_to_string(&edge.config).unwrap(), before);
+    }
+    let audit = edge.cli_ok(&["config", "audit"]);
+    assert!(
+        audit.contains("ui-remote:") && audit.contains("REJECTED"),
+        "{audit}"
     );
     // A remote session is not valid on the local listener (and vice versa).
     let r = request(
