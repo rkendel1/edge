@@ -177,8 +177,12 @@ fn discover_remembers_roots() {
         text
     };
     let root = dir.join("apps").display().to_string();
+    // Only this test's files are asserted on: the host's own systemd units and compose
+    // projects are discovered too (a CI runner lists /etc/default/chrony, for example).
+    let app = format!("+ {}", stack.join("app.env").display());
+    let worker = format!("+ {}", stack.join("worker.env").display());
     let out = discover(&["--root", &root]);
-    assert!(out.contains("1 new"), "{out}");
+    assert!(out.contains(&app), "{out}");
     let saved = std::fs::read_to_string(&config).unwrap();
     assert!(saved.contains(&format!("roots = [\"{root}\"]")), "{saved}");
     assert!(saved.contains("name = \"tmp-edge-envroots"), "{saved}");
@@ -186,6 +190,6 @@ fn discover_remembers_roots() {
     // A file that appears later is found without repeating --root.
     write_file(&stack.join("worker.env"), b"B=2\n");
     let out = discover(&[]);
-    assert!(out.contains("1 new, 2 listed"), "{out}");
+    assert!(out.contains(&worker) && !out.contains(&app), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
