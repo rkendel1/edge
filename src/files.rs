@@ -162,7 +162,8 @@ fn html_escape(s: &str) -> String {
 
 enum Found {
     File(Picked),
-    Redirect(String),
+    /// A directory asked for without its trailing slash: redirect to the same URL plus `/`.
+    AddSlash,
     Listing(PathBuf),
     Missing,
 }
@@ -244,7 +245,7 @@ fn resolve_blocking(
     spa: bool,
     browse: bool,
     rel_path: &str,
-    query: Option<&str>,
+    has_slash: bool,
     want: Want,
     forbidden: &[PathBuf],
 ) -> Found {
@@ -260,13 +261,8 @@ fn resolve_blocking(
     }
     let mut found = match std::fs::metadata(&path) {
         Ok(m) if m.is_dir() => {
-            if !rel_path.ends_with('/') {
-                let mut loc = format!("{rel_path}/");
-                if let Some(q) = query {
-                    loc.push('?');
-                    loc.push_str(q);
-                }
-                return Found::Redirect(loc);
+            if !has_slash {
+                return Found::AddSlash;
             }
             let index = path.join("index.html");
             match std::fs::metadata(&index) {
@@ -415,11 +411,15 @@ fn parse_range(v: &str, len: u64) -> Result<Option<(u64, u64)>, ()> {
     Ok(Some((start, end)))
 }
 
+/// Serve `rel_path` (the request path after `strip_path`) from `site`. `public_path` is the
+/// normalized path the client requested: whether it ends in `/` decides directory redirects,
+/// and the redirect is built from it, so that it keeps a stripped route prefix.
 pub async fn serve(
     site: &StaticSite,
     method: &Method,
     headers: &HeaderMap,
     rel_path: &str,
+    public_path: &str,
     query: Option<&str>,
 ) -> Response<Body> {
     if method != Method::GET && method != Method::HEAD {
@@ -439,15 +439,20 @@ pub async fn serve(
     };
     let (root, spa, browse) = (site.root.clone(), site.spa, site.browse);
     let forbidden = site.forbidden.clone();
-    let (rp, q) = (rel_path.to_string(), query.map(str::to_string));
+    let rp = rel_path.to_string();
+    let has_slash = public_path.ends_with('/');
     let found = tokio::task::spawn_blocking(move || {
-        resolve_blocking(&root, spa, browse, &rp, q.as_deref(), want, &forbidden)
+        resolve_blocking(&root, spa, browse, &rp, has_slash, want, &forbidden)
     })
     .await
     .unwrap_or(Found::Missing);
     let p = match found {
         Found::File(p) => p,
-        Found::Redirect(loc) => {
+        Found::AddSlash => {
+            let loc = match query {
+                Some(q) => format!("{public_path}/?{q}"),
+                None => format!("{public_path}/"),
+            };
             return Response::builder()
                 .status(StatusCode::PERMANENT_REDIRECT)
                 .header(header::LOCATION, loc)
