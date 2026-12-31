@@ -528,7 +528,15 @@ async fn handle(
                 } else {
                     path.clone()
                 };
-                files::serve(site, req.method(), req.headers(), &rel, req.uri().query()).await
+                files::serve(
+                    site,
+                    req.method(),
+                    req.headers(),
+                    &rel,
+                    &path,
+                    req.uri().query(),
+                )
+                .await
             }
         };
         for (k, v) in &route.response_headers {

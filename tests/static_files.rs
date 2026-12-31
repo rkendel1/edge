@@ -301,3 +301,62 @@ async fn large_static_file_is_streamed() {
     let rss = edge.rss_kb();
     assert!(rss < 64 * 1024, "RSS after serving 300 MiB: {rss} kB");
 }
+
+/// Directory redirects must name the URL the client asked for. With `strip_path`, the file
+/// lookup uses the stripped path, but the redirect must keep the route prefix: `/static/docs`
+/// goes to `/static/docs/`, not `/docs/` (which another route, or nothing, would answer).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_redirects_keep_the_external_path() {
+    let dir = temp_dir("dir-redirect");
+    let www = dir.join("www");
+    write_file(&www.join("index.html"), b"home");
+    write_file(&www.join("docs/index.html"), b"docs index");
+    write_file(&www.join("a/b/index.html"), b"nested index");
+    // Without strip_path, files under `/plain` live in www2/plain.
+    let www2 = dir.join("www2");
+    write_file(&www2.join("plain/docs/index.html"), b"plain docs");
+    let catch_all = upstream("catch-all").await;
+    let routes = format!(
+        "[[route]]\nname = \"stripped\"\ntls = \"off\"\npath = \"/static\"\nstrip_path = true\nroot = \"{}\"\n\n\
+         [[route]]\nname = \"slashed\"\ntls = \"off\"\npath = \"/assets/\"\nstrip_path = true\nroot = \"{}\"\n\n\
+         [[route]]\nname = \"plain\"\ntls = \"off\"\npath = \"/plain\"\nroot = \"{}\"\n\n\
+         [[route]]\nname = \"rest\"\ntls = \"off\"\nupstreams = [\"http://127.0.0.1:{catch_all}\"]\n",
+        www.display(),
+        www.display(),
+        www2.display()
+    );
+    let edge = Edge::configure(dir, "", &routes).spawn();
+    let p = edge.http_port;
+    let location = |path: &'static str| async move {
+        let r = get(p, "x", path).await;
+        assert_eq!(r.status, 308, "{path}: {}", r.text());
+        r.header("location")
+    };
+
+    // strip_path: nested directories keep the prefix.
+    assert_eq!(location("/static/docs").await, "/static/docs/");
+    assert_eq!(location("/static/a/b").await, "/static/a/b/");
+    assert_eq!(location("/static/a").await, "/static/a/");
+    // strip_path: the query string survives.
+    assert_eq!(
+        location("/static/docs?x=1&y=two").await,
+        "/static/docs/?x=1&y=two"
+    );
+    // strip_path: the mount point itself is a directory, so it gets its slash too.
+    assert_eq!(location("/static").await, "/static/");
+    assert_eq!(location("/static?x=1").await, "/static/?x=1");
+    // A route path that already ends in `/`.
+    assert_eq!(location("/assets/docs").await, "/assets/docs/");
+    // Without strip_path, the existing (correct) redirects are unchanged.
+    assert_eq!(location("/plain/docs?x=1").await, "/plain/docs/?x=1");
+
+    // Following each Location reaches the directory's index on the same route.
+    assert_eq!(get(p, "x", "/static/").await.text(), "home");
+    assert_eq!(get(p, "x", "/static/docs/").await.text(), "docs index");
+    assert_eq!(get(p, "x", "/static/a/b/").await.text(), "nested index");
+    assert_eq!(get(p, "x", "/assets/docs/").await.text(), "docs index");
+    assert_eq!(get(p, "x", "/plain/docs/").await.text(), "plain docs");
+    // Files are still served without a redirect.
+    let r = get(p, "x", "/static/docs/index.html").await;
+    assert_eq!((r.status.as_u16(), r.text().as_str()), (200, "docs index"));
+}
