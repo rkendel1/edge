@@ -84,6 +84,8 @@ Before fixes, 8 of 32 matched. The port-level fixes were path cleaning, `text/pl
 
 On a route with `strip_path = true`, `GET /static/sub` (a directory) redirects to `Location: /sub/`, dropping the `/static` mount. The client then lands on a different route; in the test config, the proxy's catch-all. `src/files.rs` builds the redirect from the already-stripped path. Blood's `serve_file` redirects to `/static/sub/`, which is correct. This exists in edge today, independent of this experiment.
 
+> **Follow-up (2026-12-31):** fixed in Rust edge by [rkendel1/edge#11](https://github.com/rkendel1/edge/pull/11), "Fix directory redirects on strip_path static routes". It's a standalone change against `main` with its own regression test, and it doesn't depend on this experiment. The finding above and the parity results in [results/](results/) are left as they were measured, against edge before that fix. Once it's merged, re-running `parity/parity.sh` should show the Rust side of the "static dir without slash" case redirect to `/static/sub/`. The case may still differ on the 308's body and `Content-Type`, which the two servers set differently.
+
 ## Developer experience, briefly
 
 - **The compiler is strict and helpful.** Every refusal named the rule and the fix: linear values must be consumed, views can't escape, layers state their effects. The port compiled to a working server in about a dozen check iterations.
