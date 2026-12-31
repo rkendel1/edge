@@ -1,0 +1,103 @@
+namespace edge_blood
+
+priv const SAMPLE: str = r#"
+[server]
+http_port = 19280
+bind = "127.0.0.1"
+
+[[route]]
+name = "static"
+path = "/static"
+strip_path = true
+root = "/srv/www"
+tls = "off"
+
+[[route]]
+name = "two"
+path = "/two"
+upstreams = ["http://127.0.0.1:1", "http://127.0.0.1:2"]
+
+[[route]]
+name = "proxy"
+upstreams = ["http://127.0.0.1:1"]
+
+[[route]]
+name = "api"
+domains = ["api.example.com"]
+upstreams = ["http://127.0.0.1:3"]
+
+[[route]]
+name = "wild"
+domains = ["*.example.com"]
+respond = 403
+
+[[route]]
+name = "off"
+disabled = true
+respond = 404
+"#
+
+test "the benchmark config parses" {
+    let c = parse_config(SAMPLE)?
+    assert c.http_port == 19280u16
+    assert c.bind == "127.0.0.1"
+    assert c.routes.len() == 5
+    assert c.routes[0].action == Action.Static("/srv/www")
+    assert c.routes[0].strip_path
+    assert c.routes[1].action == Action.Proxy(["http://127.0.0.1:1", "http://127.0.0.1:2"])
+}
+
+test "routes are chosen by host score, then longest prefix" {
+    let c = parse_config(SAMPLE)?
+    let rs = c.routes.view_of()
+    assert find_route(rs, "localhost", "/static/index.html") == .Some(0u64)
+    assert find_route(rs, "localhost", "/staticx") == .Some(2u64)
+    assert find_route(rs, "localhost", "/two/") == .Some(1u64)
+    assert find_route(rs, "localhost", "/") == .Some(2u64)
+    assert find_route(rs, "api.example.com", "/static/x") == .Some(3u64)
+    assert find_route(rs, "www.example.com", "/") == .Some(4u64)
+    assert find_route(rs, "a.b.example.com", "/") == .Some(2u64)
+}
+
+test "path prefixes match on segment boundaries" {
+    assert path_matches("/", "/anything")
+    assert path_matches("/api", "/api")
+    assert path_matches("/api", "/api/x")
+    assert !path_matches("/api", "/apix")
+    assert path_matches("/api/", "/api/x")
+}
+
+test "the host header loses its port and case" {
+    assert host_only("Example.COM:8443") == "example.com"
+    assert host_only("example.com") == "example.com"
+}
+
+test "an https upstream is refused, not silently dropped" {
+    let refused = try {
+        let _ = parse_config("[[route]]\nname = \"x\"\nupstreams = [\"https://a\"]\n")?
+        false
+    } catch { ConfigError { .. } => true }
+    assert refused
+}
+
+test "paths are cleaned like src/urlpath.rs" {
+    assert clean("/a//b/./c/../d") == "/a/b/d"
+    assert clean("/static/../../../etc/passwd") == "/etc/passwd"
+    assert clean("/static/%2e%2e/%2e%2e/etc/passwd") == "/etc/passwd"
+    assert clean("/x/") == "/x/"
+    assert clean("/") == "/"
+    assert clean("/%69ndex.html") == "/%69ndex.html"
+    assert match_key("/%61dmin") == "/admin"
+    assert percent_decode("%zz%41") == "%zzA"
+}
+
+test "segment-wise strip handles encoded prefixes" {
+    assert strip_segments("/static/index.html", "/static") == "/index.html"
+    assert strip_segments("/%73tatic/x", "/static") == "/x"
+    assert strip_segments("/static", "/static") == "/"
+}
+
+test "respond routes match in any letter case" {
+    let c = parse_config("[[route]]\nname = \"b\"\npath = \"/admin\"\nrespond = 403\n[[route]]\nname = \"p\"\nupstreams = [\"http://127.0.0.1:1\"]\n")?
+    assert find_route(c.routes.view_of(), "h", "/ADMIN/x") == .Some(0u64)
+}

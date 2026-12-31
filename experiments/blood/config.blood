@@ -1,0 +1,233 @@
+/// edge.toml, read the same way as the Rust edge reads it (src/config.rs), for the subset of
+/// route kinds this port serves: proxy, static, redirect and respond.
+namespace edge_blood
+
+/// What a route does with a request it matched.
+@derive(Eq, Show)
+pub enum Action {
+    /// Round-robin over these origins, such as `http://127.0.0.1:3000`.
+    Proxy(Vec<str>),
+    /// Files beneath this directory.
+    Static(str),
+    /// `Location` with `{uri}` replaced by the request path and query.
+    Redirect { to: str, status: u16 },
+    /// This status and no upstream.
+    Respond(u16),
+}
+
+/// One enabled `[[route]]`.
+@derive(Eq, Show)
+pub struct Route {
+    pub name: str,
+    /// Exact names, or `*.example.com` wildcards. Empty answers any host.
+    pub domains: Vec<str>,
+    pub path: str,
+    pub strip_path: bool,
+    pub action: Action,
+}
+
+/// The `[server]` table and the routes.
+@derive(Show)
+pub struct Config {
+    pub bind: str,
+    pub http_port: u16,
+    pub routes: Vec<Route>,
+}
+
+/// Why a config was refused.
+@derive(Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+priv fn port_of(server: Option<toml.Value>, key: str, fallback: u16) -> u16 fails { ConfigError } {
+    let .Some(table) = server else { return fallback }
+    let .Some(n) = table.get_int(key) else { return fallback }
+    if n < 1 || n > 65535 { fail ConfigError { message: "server.$key must be 1 to 65535, got $n" } }
+    n.to_u64().to_u16()
+}
+
+priv fn strings(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn route_of(v: toml.Value, index: u64) -> Option<Route> fails { ConfigError } {
+    if v.get_bool("disabled") ?? false { return .None }
+    let name = v.get_str("name") ?? "route-$index"
+    let path = v.get_str("path") ?? "/"
+    if !path.starts_with("/") { fail ConfigError { message: "route $name: path must start with /" } }
+    let upstreams = strings(v, "upstreams")
+    let root = v.get_str("root") ?? ""
+    let redirect = v.get_str("redirect") ?? ""
+    let respond = v.get_int("respond") ?? 0
+    let action: Action = if !redirect.is_empty() {
+        let status = v.get_int("redirect_status") ?? 308
+        Action.Redirect { to: redirect, status: status.to_u64().to_u16() }
+    } else if respond != 0 {
+        Action.Respond(respond.to_u64().to_u16())
+    } else if !root.is_empty() {
+        Action.Static(root)
+    } else if upstreams.len() > 0 {
+        for u in upstreams.view_of() {
+            if !u.starts_with("http://") {
+                fail ConfigError { message: "route $name: only http:// upstreams are supported by this port, got $u" }
+            }
+        }
+        Action.Proxy(upstreams)
+    } else {
+        fail ConfigError { message: "route $name: needs upstreams, root, redirect or respond" }
+    }
+    .Some(Route { name, domains: strings(v, "domains"), path, strip_path: v.get_bool("strip_path") ?? false, action })
+}
+
+/// Parses an edge.toml document.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        e => fail ConfigError { message: "edge.toml line ${e.line} column ${e.col}: ${e.msg}" },
+    }
+    let server = doc.get_table("server")
+    let bind = if server is .Some(s) { s.get_str("bind") ?? "0.0.0.0" } else { "0.0.0.0" }
+    let http_port = port_of(server, "http_port", 80)?
+    let routes: Vec<Route> = []
+    if doc.get_array("route") is .Some(items) {
+        for i in 0..items.len() {
+            if route_of(items[i], i)? is .Some(r) { routes.push(r) }
+        }
+    }
+    Config { bind, http_port, routes }
+}
+
+/// Mirrors `path_matches` in src/server.rs.
+pub fn path_matches(prefix: str, path: str) -> bool {
+    if prefix == "/" || prefix.ends_with("/") { return path.starts_with(prefix) }
+    if path == prefix { return true }
+    path.starts_with(prefix) && path.byte(prefix.len()) == '/'
+}
+
+/// Mirrors `HostMatch::score`: exact 3, one-label wildcard 2, any 1, no match 0.
+pub fn host_score(domains: [str], host: str) -> u8 {
+    if domains.len() == 0 { return 1u8 }
+    let best: u8 = 0
+    for d in domains {
+        if d == host { return 3u8 }
+        if d.starts_with("*") {
+            let suffix = d[1..d.len()]
+            if host.len() > suffix.len() && host.ends_with(suffix) {
+                let label = host[0..host.len() - suffix.len()]
+                if !label.contains(".") { best = 2u8 }
+            }
+        }
+    }
+    best
+}
+
+/// Mirrors `Runtime::find`: the best host score, then the longest path prefix.
+pub fn find_route(routes: [Route], host: str, path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best_score: u8 = 0
+    let best_len: u64 = 0
+    for i in 0..routes.len() {
+        let r = routes[i]
+        // Blocking routes match regardless of letter case, like src/server.rs `route_matches`.
+        let hit = if r.action is Action.Respond(_) {
+            path_matches(std.text.ascii_lower_str(r.path), std.text.ascii_lower_str(path))
+        } else {
+            path_matches(r.path, path)
+        }
+        if !hit { continue }
+        let score = host_score(r.domains.view_of(), host)
+        if score == 0 { continue }
+        if found.is_none() || score > best_score || (score == best_score && r.path.len() > best_len) {
+            found = .Some(i)
+            best_score = score
+            best_len = r.path.len()
+        }
+    }
+    found
+}
+
+/// The `Host` header without a port, lower-cased.
+pub fn host_only(header: str) -> str {
+    let h = std.text.ascii_lower_str(header.trim())
+    if h.starts_with("[") { return h }
+    let idx = h.find(":") catch { NotFound { .. } => return h }
+    h[0..idx].clone()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Percent-decodes `s`; invalid escapes stay literal, invalid UTF-8 is replaced (src/urlpath.rs `decode`).
+pub fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if hex_val(s.byte(i + 1)) is .Some(hi) {
+                if hex_val(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Merges repeated slashes and resolves `.`/`..` (also written `%2e`); other segments keep their
+/// encoding (src/urlpath.rs `clean`).
+pub fn clean(path: str) -> str {
+    if !path.starts_with("/") { return path.clone() }
+    let out: Vec<str> = []
+    let dir = false
+    let segs = path.split("/")
+    for k in 1..segs.len() {
+        let seg = segs[k]
+        dir = false
+        let d = percent_decode(seg)
+        if d == "" || d == "." {
+            dir = true
+        } else if d == ".." {
+            let _ = out.pop() ?? ""
+            dir = true
+        } else {
+            out.push(seg.clone())
+        }
+    }
+    let s = ""
+    for seg in out.view_of() {
+        s.push("/")
+        s.push(seg)
+    }
+    if dir || s.is_empty() { s.push("/") }
+    s
+}
+
+/// The fully decoded, re-cleaned form that routes match against (src/urlpath.rs `match_key`).
+pub fn match_key(cleaned: str) -> str { clean(percent_decode(cleaned)) }
+
+/// Removes a route prefix segment by segment (src/urlpath.rs `strip_prefix`).
+pub fn strip_segments(path: str, prefix: str) -> str {
+    let n: u64 = 0
+    for s in prefix.split("/") { if !s.is_empty() { n += 1 } }
+    let rest: str = path.clone()
+    for _ in 0..n {
+        let after: str = if rest.starts_with("/") { rest[1..rest.len()].clone() } else { rest.clone() }
+        let idx = after.find("/") catch { NotFound { .. } => after.len() }
+        rest = after[idx..after.len()].clone()
+    }
+    if rest.is_empty() { "/" } else { rest }
+}

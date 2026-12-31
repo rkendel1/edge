@@ -1,0 +1,265 @@
+/// edge in Blood: `edge-blood --config FILE run` serves the HTTP routes of an edge.toml
+/// (reverse proxy with round-robin, static files, redirects, fixed responses), one reactor per CPU.
+namespace edge_blood
+
+priv const VERSION: str = "edge-blood 0.0.1 (experiment)"
+/// The one catch-all route id. Real routing happens in `handle`, the way src/server.rs does it.
+priv const ROUTE_ANY: u32 = 1
+priv const MAX_CONNS: u64 = 20_000
+priv const MAX_PIPES: u64 = 20_000
+
+/// Headers that describe one hop and are never forwarded (RFC 9110 §7.6.1), plus the ones we set.
+priv fn skip_upstream(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "connection" | "keep-alive" | "proxy-connection" | "te" | "trailer" | "transfer-encoding" | "upgrade" => true,
+        "host" | "content-length" | "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host" => true,
+        _ => false,
+    }
+}
+
+/// The upstream request for `req`: same method, path (after `strip_path`), query, headers and body.
+priv fn upstream_request(origin: str, path: str, req: http.Request, host: str) -> http.ClientRequest
+    fails { http.InvalidHeader, std.Malformed }
+{
+    let query = std.bytes.to_str(req.query())?
+    let url = if query.is_empty() { "$origin$path" } else { "$origin$path?$query" }
+    let out = http.ClientRequest.new(req.method(), url)
+    let rx: [u8] = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let end = start + req.head.headers.len.to_u64()
+    let lines = std.bytes.to_str(rx[start..end])?
+    // Headers named in `Connection` are hop-by-hop too (RFC 9110 §7.6.1).
+    let listed: Vec<str> = []
+    for token in (req.header("Connection") ?? "").split(",") { listed.push(std.text.ascii_lower_str(token.trim())) }
+    for line in lines.split("\r\n") {
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let name = line[0..colon].clone()
+        if skip_upstream(name) || listed.contains(std.text.ascii_lower_str(name)) { continue }
+        let value = line[colon + 1..line.len()].trim()
+        out = out.with_added_header(name, value)?
+    }
+    out = out.with_header("X-Forwarded-Proto", "http")?
+    if !host.is_empty() { out = out.with_header("X-Forwarded-Host", host)? }
+    let body: [u8] = req.body_bytes()
+    if body.len() > 0 { out = out.with_bytes_body(body.to_vec()) }
+    out
+}
+
+/// The same body shape as src/http_util.rs `text_response`: the message and a newline.
+priv fn text(status: u16, msg: str) -> http.Response {
+    http.Response.text(status, "$msg\n").with_content_type("text/plain; charset=utf-8")
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        410u16 => "Gone",
+        451u16 => "Unavailable For Legal Reasons",
+        503u16 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+/// src/files.rs `compressible`.
+priv fn compressible(content_type: str) -> bool {
+    let mime = (content_type.split(";"))[0].trim()
+    match mime {
+        "application/json" | "application/manifest+json" | "application/xml" | "image/svg+xml" | "application/wasm" | "application/javascript" => true,
+        _ => mime.starts_with("text/"),
+    }
+}
+
+/// Files under this size are sent as they are, like src/files.rs `MIN_COMPRESS`.
+priv const MIN_COMPRESS: u64 = 1024
+/// Bound on cached gzip output per reactor; the cache is cleared when it is exceeded.
+priv const GZ_CACHE_BYTES: u64 = 16 * 1024 * 1024
+
+/// Per-reactor gzip output keyed by file and validator, like src/files.rs `gz_cache_*`.
+priv struct GzCache {
+    entries: Map<str, Vec<u8>> = Map.new(),
+    bytes: u64 = 0,
+}
+
+/// Replaces a static 200 with its gzip form when the client accepts it.
+priv fn maybe_gzip(move res: http.Response, req: http.Request, key: str, cache: std.sync.Mutex<GzCache>) -> http.Response {
+    if res.status != 200u16 || req.method() != http.Method.Get { return move res }
+    if !((req.header("Accept-Encoding") ?? "").contains("gzip")) { return move res }
+    if req.header("Range") is .Some(_) { return move res }
+    if !compressible(res.content_type) { return move res }
+    let .Bytes(raw) = res.body else { return move res }
+    if raw.len() < MIN_COMPRESS { return move res }
+    let etag = res.header("ETag") ?? ""
+    let id = "$key|$etag"
+    let z: Vec<u8> = std.sync.Mutex.with(cache, { mut c =>
+        if c.entries.get_view(id) is .Some(hit) { return hit.to_owned() }
+        let made = std.compress.gzip.compress_level(raw.view_of(), 5u8)
+        if c.bytes + made.len() > GZ_CACHE_BYTES { c.entries = Map.new(); c.bytes = 0 }
+        c.bytes += made.len()
+        c.entries.insert(id.clone(), made.clone())
+        made
+    })
+    let headers = res.headers.replace("Accept-Ranges: bytes\r\n", "Accept-Ranges: none\r\n")
+    http.Response {
+        status: 200u16,
+        content_type: res.content_type.clone(),
+        headers: "${headers}Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n",
+        body: http.Body.Bytes(move z),
+    }
+}
+
+/// One per reactor, each with its own round-robin counter and gzip cache.
+priv layer Exchange.Edge(routes: Vec<Route>): http.Exchange needs { std.sys.Fs } {
+    let rr: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let gz: std.sync.Mutex<GzCache> = std.sync.Mutex.new(GzCache {})
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // One id per method: the router refuses to reuse an id. HEAD falls back to GET.
+        let methods = [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch, http.Method.Options]
+        for i in 0..methods.len() {
+            b.add_with_plan(methods[i], "/*rest", ROUTE_ANY + i.to_u32(), http.BodyPlan.Buffer {})?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status != 200u16 { return http.Outcome.Reply(http.Response.status(meta.match_status)) }
+        let raw: str = std.text.from_utf8_slice(req.path()) catch { _ => return http.Outcome.Reply(text(400u16, "bad request path")) }
+        // Route on the normalized path, and pass that same path on (src/server.rs).
+        let path = clean(raw)
+        let host_header = req.header("Host") ?? ""
+        let host = host_only(host_header)
+        let .Some(i) = find_route(routes.view_of(), host, match_key(path)) else {
+            return http.Outcome.Reply(text(404u16, "no route for this host and path"))
+        }
+        let .Some(r) = routes.get_cloned(i) else { return http.Outcome.Reply(http.Response.status(500u16)) }
+        let rel: str = if r.strip_path && r.path != "/" { strip_segments(path, r.path) } else { path.clone() }
+        match r.action {
+            Action.Respond(status) => http.Outcome.Reply(text(status, reason(status))),
+            Action.Redirect { to, status } => {
+                let query = std.bytes.to_str(req.query()) ?? ""
+                let pq = if query.is_empty() { raw.clone() } else { "$raw?$query" }
+                http.Outcome.Reply(http.Response.empty(status).with_header("Location", to.replace("{uri}", pq)))
+            },
+            Action.Static(root) => {
+                let options = http.FileOptions { symlinks: http.SymlinkPolicy.WithinRoot }
+                let res = http.serve_file(std.path.OsPath.from_str(root), rel, req, options)
+                if res.status == 404u16 { return http.Outcome.Reply(text(404u16, "not found")) }
+                http.Outcome.Reply(maybe_gzip(move res, req, "$root$rel", gz))
+            },
+            Action.Proxy(origins) => {
+                let n = rr.fetch_add(1, std.sync.Ordering.Relaxed)
+                let origin = origins[n % origins.len()]
+                try {
+                    let upstream = upstream_request(origin, rel, req, host_header)?
+                    http.Outcome.Pipe { upstream: move upstream }
+                } catch {
+                    _ => http.Outcome.Reply(text(400u16, "bad request")),
+                }
+            },
+        }
+    }
+}
+
+/// Parses `a.b.c.d` into the `u32` that `http.ServerConfig.addr` takes.
+priv fn ipv4(text: str) -> u32 fails { ConfigError } {
+    let parts = text.split(".")
+    if parts.len() != 4 { fail ConfigError { message: "server.bind must be an IPv4 address, got $text" } }
+    let addr: u32 = 0
+    for p in parts {
+        let n = std.num.parse_u64(p) catch { _ => fail ConfigError { message: "server.bind: bad address $text" } }
+        if n > 255 { fail ConfigError { message: "server.bind: bad address $text" } }
+        addr = (addr << 8) | n.to_u32()
+    }
+    addr
+}
+
+/// Runs one reactor on its own SO_REUSEPORT listener until the process is killed.
+priv fn run_reactor(cfg: Config, addr: u32) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
+{
+    let server_cfg = http.ServerConfig { addr, port: cfg.http_port, reuseport: true, max_conns: MAX_CONNS }
+    let (srv, handle) = http.BoundServer.bind(move server_cfg) catch { e => return "listen on port ${cfg.http_port}: $e" }
+    handle.release()
+    let pipe = http.PipeConfig {
+        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+        max_in_flight: MAX_PIPES,
+    }
+    provide { http.SseHub.None, http.WorkerLane.None, tls.Disabled, Exchange.Edge(cfg.routes.clone()), http.Ticker.None, http.PipeLane.Live(pipe) } {
+        try { srv.run()?; "" } catch {
+            std.sys.IoError { kind, .. } => "server stopped: $kind",
+            _ => "routes conflict",
+        }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: edge-blood --config FILE run | edge-blood version")
+    2u8
+}
+
+/// CPUs this process may run on (its affinity mask, so `taskset` is honoured), at least 1.
+priv fn allowed_cpus() -> u64 needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => return 1 }
+    for line in status.lines() {
+        if !line.starts_with("Cpus_allowed:") { continue }
+        let count: u64 = 0
+        for c in line["Cpus_allowed:".len()..line.len()].trim().chars() {
+            let u: u32 = c
+            let nibble: u64 = if u >= 48 && u <= 57 { (u - 48).to_u64() } else if u >= 97 && u <= 102 { (u - 87).to_u64() } else { 0 }
+            count += (nibble & 1) + ((nibble >> 1) & 1) + ((nibble >> 2) & 1) + ((nibble >> 3) & 1)
+        }
+        return std.num.max(1u64, count)
+    }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let args = std.os.args()
+        let config_path: str = "/etc/edge/edge.toml"
+        let command: str = ""
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--config" && i + 1 < args.len() {
+                config_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            command = a.clone()
+            i += 1
+        }
+        if command == "version" {
+            std.sys.Stdio.write_out(std.bytes.of_str("$VERSION\n")) ?? ()
+            return 0u8
+        }
+        if command != "run" { return usage() }
+        let text = std.sys.Fs.read_text(config_path) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read $config_path"); return 1u8 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("$config_path is not UTF-8"); return 1u8 },
+        }
+        let cfg = parse_config(text) catch { e => { std.sys.Stdio.eprintln(e.message); return 1u8 } }
+        let addr = ipv4(cfg.bind) catch { e => { std.sys.Stdio.eprintln(e.message); return 1u8 } }
+        let wanted = std.sys.Env.var("EDGE_REACTORS") ?? ""
+        let reactors: u64 = if wanted.is_empty() { allowed_cpus() } else { std.num.parse_u64(wanted) ?? 1 }
+        std.sys.Stdio.eprintln("$VERSION: ${cfg.routes.len()} routes on ${cfg.bind}:${cfg.http_port}, $reactors reactors")
+        let fault: str = scope {
+            let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new()
+            for _ in 0..reactors {
+                let job: std.tasks.Task<str, std.tasks.NoError> = fork { run_reactor(cfg, addr) }
+                tasks.push(move job)
+            }
+            let first: str = ""
+            for t in move tasks {
+                let msg = t.join_ok()
+                if first.is_empty() { first = msg }
+            }
+            first
+        }
+        if !fault.is_empty() { std.sys.Stdio.eprintln(fault); return 1u8 }
+        0u8
+    }
+}
