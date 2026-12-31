@@ -177,16 +177,30 @@ priv fn ipv4(text: str) -> u32 fails { ConfigError } {
 }
 
 /// Runs one reactor on its own SO_REUSEPORT listener until the process is killed.
-priv fn run_reactor(cfg: Config, addr: u32) -> str
+/// Outbound pool overrides for the runtime audit (RUNTIME_AUDIT.md). `.None` keeps Blood's defaults.
+@derive(Copy)
+priv struct PoolKnobs {
+    idle_per_host: Option<u64> = .None,
+    idle_total: Option<u64> = .None,
+}
+
+/// An unsigned integer from the environment, or `.None` when unset or not a number.
+priv fn env_u64(name: str) -> Option<u64> needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? return .None
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn run_reactor(cfg: Config, addr: u32, knobs: PoolKnobs) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup }
 {
     let server_cfg = http.ServerConfig { addr, port: cfg.http_port, reuseport: true, max_conns: MAX_CONNS }
     let (srv, handle) = http.BoundServer.bind(move server_cfg) catch { e => return "listen on port ${cfg.http_port}: $e" }
     handle.release()
-    let pipe = http.PipeConfig {
-        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
-        max_in_flight: MAX_PIPES,
-    }
+    let client = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    if knobs.idle_per_host is .Some(n) { client.max_idle_per_host = n }
+    if knobs.idle_total is .Some(n) { client.max_idle_total = n }
+    let pipe = http.PipeConfig { client, max_in_flight: MAX_PIPES }
     provide { http.SseHub.None, http.WorkerLane.None, tls.Disabled, Exchange.Edge(cfg.routes.clone()), http.Ticker.None, http.PipeLane.Live(pipe) } {
         try { srv.run()?; "" } catch {
             std.sys.IoError { kind, .. } => "server stopped: $kind",
@@ -244,12 +258,13 @@ pub fn main() -> u8 {
         let cfg = parse_config(text) catch { e => { std.sys.Stdio.eprintln(e.message); return 1u8 } }
         let addr = ipv4(cfg.bind) catch { e => { std.sys.Stdio.eprintln(e.message); return 1u8 } }
         let wanted = std.sys.Env.var("EDGE_REACTORS") ?? ""
+        let knobs = PoolKnobs { idle_per_host: env_u64("EDGE_IDLE_PER_HOST"), idle_total: env_u64("EDGE_IDLE_TOTAL") }
         let reactors: u64 = if wanted.is_empty() { allowed_cpus() } else { std.num.parse_u64(wanted) ?? 1 }
         std.sys.Stdio.eprintln("$VERSION: ${cfg.routes.len()} routes on ${cfg.bind}:${cfg.http_port}, $reactors reactors")
         let fault: str = scope {
             let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new()
             for _ in 0..reactors {
-                let job: std.tasks.Task<str, std.tasks.NoError> = fork { run_reactor(cfg, addr) }
+                let job: std.tasks.Task<str, std.tasks.NoError> = fork { run_reactor(cfg, addr, knobs) }
                 tasks.push(move job)
             }
             let first: str = ""

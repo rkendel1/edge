@@ -1,0 +1,9 @@
+PASS  blood: handler sees the client (/whoami): 127.0.0.1
+PASS  blood: upstream receives X-Forwarded-For: 127.0.0.1
+PASS  rust:  upstream receives X-Forwarded-For: 127.0.0.1
+PASS  blood: a client-supplied value is replaced, not trusted: 127.0.0.1
+PASS  rust:  a client-supplied value is replaced, not trusted: 127.0.0.1
+PASS  blood: 20 separate connections each see their client: 20 x 127.0.0.1
+PASS  blood: 3 requests on one keep-alive connection: 3 x 127.0.0.1
+
+all checks passed

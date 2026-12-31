@@ -86,6 +86,8 @@ On a route with `strip_path = true`, `GET /static/sub` (a directory) redirects t
 
 > **Follow-up (2026-12-31):** fixed in Rust edge by [rkendel1/edge#11](https://github.com/rkendel1/edge/pull/11), "Fix directory redirects on strip_path static routes". It's a standalone change against `main` with its own regression test, and it doesn't depend on this experiment. The finding above and the parity results in [results/](results/) are left as they were measured, against edge before that fix. Once it's merged, re-running `parity/parity.sh` should show the Rust side of the "static dir without slash" case redirect to `/static/sub/`. The case may still differ on the 308's body and `Content-Type`, which the two servers set differently.
 
+> **Correction (2026-12-31):** the bug wasn't new. Edge's `BACKLOG.md` already listed it as B-1011 ("reported, not yet reproduced"); the parity run was its first reproduction. The follow-up runtime audit is in [RUNTIME_AUDIT.md](RUNTIME_AUDIT.md).
+
 ## Developer experience, briefly
 
 - **The compiler is strict and helpful.** Every refusal named the rule and the fix: linear values must be consumed, views can't escape, layers state their effects. The port compiled to a working server in about a dozen check iterations.

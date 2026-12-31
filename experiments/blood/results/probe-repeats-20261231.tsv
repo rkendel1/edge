@@ -1,0 +1,9 @@
+label	conns	path	rps	p50_ms	p99_ms	ok_pct	cpu_pct	vol_cs	invol_cs	upstream_time_wait	upstream_est_peak
+rust proxy	1000	/	49745	8.182	81.332	100	177	11	120	13	500
+blood proxy (defaults)	1000	/	20093	47.664	121.353	100	183	618	634	16832	511
+blood proxy, idle fix, 2 reactors	1000	/	78474	12.022	23.405	100	178	2760	1184	0	500
+blood proxy, idle fix, 4 reactors	1000	/	77202	12.528	20.353	100	175	8230	3167	0	500
+rust proxy	1000	/	57640	7.296	65.92	100	181	9	0	11	505
+blood proxy (defaults)	1000	/	19046	48.876	144.182	100	183	0	0	16231	580
+blood proxy, idle fix, 2 reactors	1000	/	75986	12.112	26.233	100	176	2599	1220	0	500
+blood proxy, idle fix, 4 reactors	1000	/	58289	16.803	27.826	100	166	8815	3042	0	500

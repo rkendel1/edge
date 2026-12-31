@@ -1,0 +1,46 @@
+# 73012 req/s, p99 28 ms; env: EDGE_IDLE_PER_HOST=1024 EDGE_IDLE_TOTAL=4096
+     8.14%  [k] _raw_spin_unlock_irqrestore                                                                              -      -            
+     6.29%  [.] blood$http_http.resolve_sse_slot$ccc0f97ff43a3c46529d355bdccac4c8                                        -      -            
+     2.80%  [.] blood$http_http.pipe_put_phase_52f5b09a4635f623e4ce7df1742cd8693edc14e$821682ca1969fad1c1420bb7878dbbb3  -      -            
+     2.73%  [.] __memmove_avx512_unaligned_erms                                                                          -      -            
+     2.35%  [k] do_epoll_ctl                                                                                             -      -            
+     1.97%  [k] do_syscall_64                                                                                            -      -            
+     1.90%  [k] fdget                                                                                                    -      -            
+     1.85%  [k] __inet_lookup_established                                                                                -      -            
+     1.85%  [k] tcp_sendmsg_locked                                                                                       -      -            
+     1.47%  [k] skb_release_data                                                                                         -      -            
+     1.33%  [k] __dev_queue_xmit                                                                                         -      -            
+     1.27%  [k] _raw_spin_unlock_irq                                                                                     -      -            
+     1.27%  [k] tcp_rcv_established                                                                                      -      -            
+     1.22%  [.] blood$http_http.pipe_op_refill_0aaa8e17290a420b02300ee551ae8a78dc857c2$2e8dcd0028e8cf04b65ff4a0d5da4352  -      -            
+     1.15%  [.] blood$std.seek_67ec64fbcafe9eeac3502fdcfd90fc3af54f6014edf6960efbbf8a4$9de6bc068f7db453bd4cfd4afef67b1b  -      -            
+     1.09%  [k] net_rx_action                                                                                            -      -            
+     1.06%  [k] _copy_to_iter                                                                                            -      -            
+     1.06%  [.] blood$http_http.pipe_op_step_a24a94f2c13bd246b308de591f710070951fa52c9$25b77003dca8283a9b524b1b3971605f  -      -            
+     1.02%  [k] tcp_ack                                                                                                  -      -            
+     0.95%  [k] _raw_spin_lock                                                                                           -      -            
+     0.93%  [.] blood$http_http.pump_exchange_pipes_sockets_ae364ae7ba0362b848170f1595$d9c3729c53ad46c8452b34c21a0ee93e  -      -            
+     0.93%  [k] handle_softirqs                                                                                          -      -            
+     0.91%  [.] blood$http_http.drive_reading_head_25e82217551f2b2b8f3ef1b12e73c3382e7$7c3625337287a1270976a3c95f130efb  -      -            
+     0.75%  [.] blood$http_http.wipe_slot_request_data$c8c3f75bf545777ad8e7794783a38d16                                  -      -            
+     0.75%  [k] skb_clone                                                                                                -      -            
+     0.74%  [.] blood$std.sync.mutex_lock_impl$9c70717012829e87b7d50be3740766ed                                          -      -            
+     0.72%  [k] ___slab_alloc                                                                                            -      -            
+     0.72%  [k] __skb_datagram_iter.constprop.0                                                                          -      -            
+     0.68%  [.] blood$http_http.Reactor.stream_queued$0c7ae1e6dd9943a81be69af45458aebf                                   -      -            
+     0.66%  [k] ep_send_events                                                                                           -      -            
+     0.65%  [k] __ip_queue_xmit                                                                                          -      -            
+     0.65%  [.] blood$std.rt.buf_regrow_u8_val$4ef43770e626996a578fa49f8855c20c                                          -      -            
+     0.63%  [k] read_tsc                                                                                                 -      -            
+     0.59%  [.] __GI___pthread_enable_asynccancel                                                                        -      -            
+     0.59%  [k] ep_remove                                                                                                -      -            
+     0.59%  [k] tcp_recvmsg_locked                                                                                       -      -            
+     0.57%  [k] slab_update_freelist.isra.0                                                                              -      -            
+     0.56%  [.] blood$std.rt.buf_free_bytes$651ef464213c4dc5f4181db992a69024                                             -      -            
+     0.56%  [k] sock_poll                                                                                                -      -            
+     0.54%  [k] fput                                                                                                     -      -            
+## by dso
+    54.86%  [kernel.kallsyms]
+    38.92%  edge-blood-sym   
+     5.95%  libc.so.6        
+     0.27%  [vdso]           

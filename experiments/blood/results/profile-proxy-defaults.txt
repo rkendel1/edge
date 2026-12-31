@@ -1,0 +1,46 @@
+# 20173 req/s, p99 112 ms; env: 
+    21.79%  [k] __inet_hash_connect                                                                                      -      -            
+    11.04%  [k] read_tsc                                                                                                 -      -            
+    10.66%  [k] __raw_callee_save___pv_queued_spin_unlock                                                                -      -            
+     7.97%  [k] _raw_spin_lock                                                                                           -      -            
+     7.16%  [k] __inet_check_established                                                                                 -      -            
+     4.25%  [k] _raw_spin_lock_bh                                                                                        -      -            
+     3.53%  [k] _raw_spin_unlock_irqrestore                                                                              -      -            
+     2.98%  [k] tcp_twsk_unique                                                                                          -      -            
+     2.23%  [k] ktime_get                                                                                                -      -            
+     1.04%  [k] __inet_lookup_established                                                                                -      -            
+     1.00%  [.] __memmove_avx512_unaligned_erms                                                                          -      -            
+     0.72%  [k] __rcu_read_unlock                                                                                        -      -            
+     0.62%  [k] fdget                                                                                                    -      -            
+     0.54%  [k] __rcu_read_lock                                                                                          -      -            
+     0.52%  [k] _raw_spin_unlock_irq                                                                                     -      -            
+     0.47%  [k] __local_bh_enable_ip                                                                                     -      -            
+     0.45%  [k] __pv_queued_spin_lock_slowpath                                                                           -      -            
+     0.44%  [k] net_rx_action                                                                                            -      -            
+     0.40%  [k] do_syscall_64                                                                                            -      -            
+     0.40%  [k] tcp_rcv_established                                                                                      -      -            
+     0.38%  [k] do_epoll_ctl                                                                                             -      -            
+     0.35%  [k] __refcount_add.constprop.0                                                                               -      -            
+     0.35%  [k] handle_softirqs                                                                                          -      -            
+     0.30%  [k] __ip_queue_xmit                                                                                          -      -            
+     0.30%  [k] _raw_spin_unlock                                                                                         -      -            
+     0.28%  [k] ___slab_alloc                                                                                            -      -            
+     0.28%  [k] __tcp_transmit_skb                                                                                       -      -            
+     0.27%  [k] __dev_queue_xmit                                                                                         -      -            
+     0.27%  [k] tcp_ack                                                                                                  -      -            
+     0.25%  [k] skb_release_data                                                                                         -      -            
+     0.25%  [k] tcp_poll                                                                                                 -      -            
+     0.25%  [k] tcp_sendmsg_locked                                                                                       -      -            
+     0.23%  [k] _copy_to_iter                                                                                            -      -            
+     0.23%  [k] _raw_spin_unlock_bh                                                                                      -      -            
+     0.23%  [.] blood$http_http.pipe_op_step_a24a94f2c13bd246b308de591f710070951fa52c9$25b77003dca8283a9b524b1b3971605f  -      -            
+     0.20%  [k] __cond_resched                                                                                           -      -            
+     0.20%  [k] ep_send_events                                                                                           -      -            
+     0.20%  [k] inet_sendmsg                                                                                             -      -            
+     0.20%  [k] sock_def_readable                                                                                        -      -            
+     0.17%  [k] __ip_local_out                                                                                           -      -            
+## by dso
+    92.12%  [kernel.kallsyms]
+     5.54%  edge-blood-sym   
+     2.26%  libc.so.6        
+     0.08%  [vdso]           

@@ -1,0 +1,11 @@
+/// Proof for RUNTIME_AUDIT.md: a reverse proxy that reports the client address it reads from
+/// `RequestMeta.peer`. Builds only inside a Blood v0.0.28 checkout with ../blood-peer-addr.patch.
+Package {
+    name: "xff_proxy"
+    src: "."
+    entry: "xff_proxy.main"
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", caps: [.Fs] }
+    ]
+}

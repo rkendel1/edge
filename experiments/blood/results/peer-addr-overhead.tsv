@@ -1,0 +1,13 @@
+label	conns	path	rps	p50_ms	p99_ms	ok_pct	cpu_pct	vol_cs	invol_cs	upstream_time_wait	upstream_est_peak
+stock, new connection per request	64	/r	22972	0.685	14.47	100	57	140709	387	0	0
+patched, new connection per request	64	/r	23233	0.677	13.11	100	58	138788	631	1	0
+stock, keep-alive	64	/r	96376	0.152	12.264	100	69	106921	209	2	0
+patched, keep-alive	64	/r	95535	0.161	12.266	100	81	102495	126	3	0
+stock, new connection per request	64	/r	21210	0.712	13.372	100	54	134527	319	4	0
+patched, new connection per request	64	/r	17748	0.948	13.392	100	47	127535	185	5	0
+stock, keep-alive	64	/r	105573	0.146	12.234	100	74	111686	316	6	0
+patched, keep-alive	64	/r	102337	0.151	12.239	100	75	116239	122	7	0
+stock, new connection per request	64	/r	22925	0.683	13.392	100	57	138095	509	8	0
+patched, new connection per request	64	/r	23347	0.68	13.118	100	58	139309	282	9	0
+stock, keep-alive	64	/r	103860	0.147	12.234	100	73	113199	457	8	0
+patched, keep-alive	64	/r	98342	0.159	12.256	100	78	110992	606	8	0

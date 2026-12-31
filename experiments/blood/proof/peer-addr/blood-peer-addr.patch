@@ -1,0 +1,449 @@
+From baf9177cd2f87127d832a219bc1d8c94f74c32b0 Mon Sep 17 00:00:00 2001
+From: experiment <experiment@localhost>
+Date: Thu, 31 Dec 2026 03:17:17 +0000
+Subject: [PATCH] std, http: expose the client's address to request handlers
+
+std.sys.Net.peer_addr(fd) returns a connected socket's peer (getpeername), IPv4
+or IPv6 with port; layers that do not override it fail ENOTSUP. The epoll and
+io_uring reactors read it once per accepted connection, keep it in a per-slot
+array beside the slots (Conn stays 128 bytes), and pass it to Request.peer and
+RequestMeta.peer. Unix-domain connections report None.
+---
+ pkg/http/app/app.blood              |  4 +++
+ pkg/http/server/app_service.blood   | 12 ++++----
+ pkg/http/server/exchange.blood      |  3 ++
+ pkg/http/server/reactor.blood       | 20 +++++++++----
+ pkg/http/server/server.blood        |  3 +-
+ pkg/http/server/tls_transport.blood |  4 +--
+ pkg/http/server/uring_reactor.blood | 15 +++++++++-
+ pkg/http/server_tests.blood         | 46 +++++++++++++++++++++++++++++
+ std/os/net.blood                    | 23 +++++++++++++++
+ std/sys/net.blood                   | 17 +++++++++++
+ std/sys/net_tests.blood             | 21 +++++++++++++
+ 11 files changed, 153 insertions(+), 15 deletions(-)
+
+diff --git a/pkg/http/app/app.blood b/pkg/http/app/app.blood
+index e54cb19..3566ef2 100644
+--- a/pkg/http/app/app.blood
++++ b/pkg/http/app/app.blood
+@@ -25,6 +25,10 @@ pub struct Request {
+     pub allow: str = "",
+     pub pattern: str = "",
+     pub rx: std.bytes.Bytes,
++    /// The connected client's address, IPv4 or IPv6 with its port, when the server could read it
++    /// at accept (`std.sys.Net.peer_addr`); `.None` for Unix-domain sockets, the `io_uring`
++    /// reactor, test loopbacks and layers that cannot say. For `X-Forwarded-For` and logs.
++    pub peer: Option<std.sys.SocketAddr> = Option<std.sys.SocketAddr>.None,
+ }
+ 
+ /// Wraps a parsed [[WireRequest]] and its owning receive buffer `rx` into an undispatched
+diff --git a/pkg/http/server/app_service.blood b/pkg/http/server/app_service.blood
+index 185d4f2..8e45a61 100644
+--- a/pkg/http/server/app_service.blood
++++ b/pkg/http/server/app_service.blood
+@@ -435,12 +435,13 @@ priv fn compact_if_over_u32(mut c: Conn) {
+     }
+ }
+ 
+-priv fn take_routed_head_request(mut c: Conn, router: Router, head: RequestHead) -> Request {
++priv fn take_routed_head_request(mut c: Conn, router: Router, head: RequestHead, peer: Option<std.sys.SocketAddr>) -> Request {
+     compact_if_over_u32(mut c)
+     let wire: WireRequest = WireRequest { head, body: EMPTY_APP_SPAN, trailers: EMPTY_APP_SPAN }
+     let shifted: WireRequest = if c.at > 0u64 { shift_wire_request(wire, c.at.to_u32()) } else { wire }
+     let taken_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
+     let req: Request = Request.from_wire(shifted, move taken_rx)
++    req.peer = peer
+     populate_request_match(router, mut req)
+     req
+ }
+@@ -464,7 +465,7 @@ priv fn apply_head_verdict_tx(mut tx: std.bytes.Bytes, head_only: bool, date: [u
+ // Mirrors `drive_with_action` in `h1/conn.blood` because `drive_with_action`'s non-inlined closure
+ // parameter cannot forward ambient service `needs`, keeping this module additive without widening
+ // `h1/conn.blood`. Shared by `App` (ungated/gated) and `StreamApp` via `ServiceDispatchOps`.
+-priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Config, now: Now, force_close: bool) -> DriveResult needs { ServiceDispatchOps } {
++priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Config, now: Now, force_close: bool, peer: Option<std.sys.SocketAddr> = Option<std.sys.SocketAddr>.None) -> DriveResult needs { ServiceDispatchOps } {
+     if c.state.mode != PHASE_READING { recv_non_reading(mut c, cfg); return DriveResult.None }
+     let outcome: DriveResult = DriveResult.None
+     let close: bool = loop {
+@@ -522,7 +523,7 @@ priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Con
+         let send_continue: bool = true
+         if first && ServiceDispatchOps.gate_active() {
+             let head_only: bool = head.method is Method.Head
+-            let head_req: Request = take_routed_head_request(mut c, router, head)
++            let head_req: Request = take_routed_head_request(mut c, router, head, peer)
+             let verdict: Option<bool> = ServiceDispatchOps.check_head(id, head_req, now.date, head_only, now.ms, route_body_plan, mut c.tx)
+             c.rx = head_req.into_rx()
+             match verdict {
+@@ -566,6 +567,7 @@ priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Con
+                 }
+                 let taken_rx: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.rx, std.bytes.Bytes.new())
+                 let app_req: Request = Request.from_wire(r2, move taken_rx)
++                app_req.peer = peer
+                 let streaming: bool = ServiceDispatchOps.is_stream()
+                 let svc_close: bool = false
+                 let action: StreamAction = if streaming {
+@@ -758,7 +760,7 @@ priv fn dispatch_service_core<T: Transport>(mut r: Reactor, mut t: T, router: Ro
+         if ready_before(mut r, mut t, slot, ev.error, now) is .Some((before, got)) {
+             let draining: bool = r.phase is ReactorPhase.Draining
+             if got {
+-                let outcome: DriveResult = received_dispatch_mode(mut r.slots[slot].conn, router, id, cfg, now, draining)
++                let outcome: DriveResult = received_dispatch_mode(mut r.slots[slot].conn, router, id, cfg, now, draining, r.peers[slot])
+                 recycle_rx_if_drained(mut r, slot)
+                 apply_drive_result(mut r, slot, outcome, now.ms)
+                 if outcome is DriveResult.StartSse { rejected_head: false, .. } && ServiceDispatchOps.is_pull_stream(id) {
+@@ -769,7 +771,7 @@ priv fn dispatch_service_core<T: Transport>(mut r: Reactor, mut t: T, router: Ro
+             let drained_any: bool = false
+             while flush_owed(mut r, mut t, slot, ev.hangup, now.ms) {
+                 drained_any = true
+-                let outcome2: DriveResult = received_dispatch_mode(mut r.slots[slot].conn, router, id, cfg, now, draining)
++                let outcome2: DriveResult = received_dispatch_mode(mut r.slots[slot].conn, router, id, cfg, now, draining, r.peers[slot])
+                 recycle_rx_if_drained(mut r, slot)
+                 apply_drive_result(mut r, slot, outcome2, now.ms)
+                 if outcome2 is DriveResult.StartSse { rejected_head: false, .. } && ServiceDispatchOps.is_pull_stream(id) {
+diff --git a/pkg/http/server/exchange.blood b/pkg/http/server/exchange.blood
+index 82382a4..2745b41 100644
+--- a/pkg/http/server/exchange.blood
++++ b/pkg/http/server/exchange.blood
+@@ -68,6 +68,8 @@ pub struct RequestMeta {
+     pub body_plan: BodyPlan = BodyPlan.Buffer {},
+     pub trace: Option<std.log.SpanContext> = .None,
+     pub cancelled: bool = false,
++    /// The client's address, from [[Request.peer]].
++    pub peer: Option<std.sys.SocketAddr> = .None,
+ }
+ 
+ priv fn single_traceparent(req: Request) -> Option<std.log.SpanContext> {
+@@ -110,6 +112,7 @@ pub fn RequestMeta.from_request(
+         body_plan,
+         trace: single_traceparent(req),
+         cancelled: std.tasks.scope_cancelled(),
++        peer: req.peer,
+     }
+ }
+ 
+diff --git a/pkg/http/server/reactor.blood b/pkg/http/server/reactor.blood
+index 36f6d29..d8e215e 100644
+--- a/pkg/http/server/reactor.blood
++++ b/pkg/http/server/reactor.blood
+@@ -62,11 +62,14 @@ priv fn deregister_listener(mut poll: std.sys.Poller, raw: i32) needs { std.sys.
+ /// The next connection on `listener`, switched to non-blocking; `EAGAIN` when none waits. The
+ /// accepted socket changes hands as a descriptor number (the [[Transport]] contract), so ownership
+ /// passes through [[std.os.into_raw]] exactly once, here.
+-priv fn accept_nonblocking(listener: i32) -> i32 needs { std.sys.Net } fails { std.os.Errno } {
++/// The peer's address is read once here (`std.sys.Net.peer_addr`) and travels with the slot to
++/// [[Request.peer]] and [[RequestMeta.peer]]; `.None` when the layer cannot say.
++priv fn accept_nonblocking(listener: i32) -> (i32, Option<std.sys.SocketAddr>) needs { std.sys.Net } fails { std.os.Errno } {
+     let l: std.os.Fd = std.os.from_raw(listener)
+     defer { let _ = std.os.into_raw(move l); }
+     let fd: std.os.Fd = try { std.sys.Net.accept_nonblocking(l)? } catch { err => fail std.os.Errno { code: errno_of(err) } }
+-    std.os.into_raw(move fd)
++    let peer: Option<std.sys.SocketAddr> = try { .Some(std.sys.Net.peer_addr(fd)?) } catch { std.sys.IoError { .. } => .None }
++    (std.os.into_raw(move fd), peer)
+ }
+ 
+ /// What one socket call moved: bytes, nothing yet, the peer's clean end (a read of 0), or a failure.
+@@ -84,7 +87,7 @@ priv fn socket_flow(code: i32) -> Flow {
+ /// One accept answer: a connection, nothing waiting, a dead handshake (the peer reset or aborted it
+ /// before it was taken), a starved kernel, a failure.
+ @derive(std.Eq, Copy)
+-pub enum Accepted { Conn { fd: i32 }, Empty, Retry, Starved, Failed { code: i32 } }
++pub enum Accepted { Conn { fd: i32, peer: Option<std.sys.SocketAddr> = Option<std.sys.SocketAddr>.None }, Empty, Retry, Starved, Failed { code: i32 } }
+ 
+ /// `accept(2)`'s errno as an answer.
+ ///
+@@ -109,9 +112,9 @@ priv const ACCEPT_RETRIES: u64 = 64
+ 
+ /// Advances one accept retry iteration, mapping `errno` through [[accept_answer]] and
+ /// returning `.Some(Accepted.Starved)` when `got` is retryable and `left == 0`, or `.None` to keep looping.
+-priv fn accept_retry_step(got: Result<i32, std.os.Errno>, left: u64) -> Option<Accepted> {
++priv fn accept_retry_step(got: Result<(i32, Option<std.sys.SocketAddr>), std.os.Errno>, left: u64) -> Option<Accepted> {
+     let res: Accepted = match got {
+-        .Ok(fd) => Accepted.Conn { fd },
++        .Ok((fd, peer)) => Accepted.Conn { fd, peer },
+         .Err(std.os.Errno { code }) => accept_answer(code),
+     }
+     if !(res is Accepted.Retry) { Option.Some(res) }
+@@ -360,6 +363,9 @@ pub struct Reactor {
+     priv slot_kind: Vec<u8> = Vec.new(),
+     /// Last interest registered with `poll` for each slot (`Interest.empty()` when closed/detached).
+     priv watched: Vec<std.sys.Interest> = Vec.new(),
++    /// Per slot: the client address read at accept ([[Request.peer]]). Kept beside the slots, like
++    /// `watched`, so `Conn` and `ConnSlot` keep their layout budgets.
++    priv peers: Vec<Option<std.sys.SocketAddr>> = Vec.new(),
+     /// Sparse per-slot state for live SSE streams; stays empty when no streams are open.
+     priv sse: Map<u64, SseSlot> = Map.new<u64, SseSlot>(),
+     /// Closed SSE stream notifications not yet drained by `dispatch_stream` or `take_closed_streams`.
+@@ -1062,7 +1068,7 @@ priv fn accept_all<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64) needs {
+             break
+         }
+         match transport_accept(mut t) {
+-            Accepted.Conn { fd } => {
++            Accepted.Conn { fd, peer } => {
+                 if r.open >= r.max_conns {
+                     transport_close(mut t, fd)
+                     continue
+@@ -1083,11 +1089,13 @@ priv fn accept_all<T: Transport>(mut r: Reactor, mut t: T, now_ms: u64) needs {
+                     r.gens.push(1u32)
+                     r.slot_kind.push(KIND_HTTP)
+                     r.watched.push(init_bits)
++                    r.peers.push(peer)
+                 } else {
+                     r.free.truncate(r.free.len() - 1)
+                     r.slots[slot] = ConnSlot { state: SlotState.Open { fd }, conn: move accepted_conn }
+                     r.slot_kind[slot] = KIND_HTTP
+                     r.watched[slot] = init_bits
++                    r.peers[slot] = peer
+                 }
+                 r.timers.set(slot, min_opt_u64(r.slots[slot].conn.phase().deadline(), SocketTransportOps.deadline(fd)))
+                 r.open = r.open + 1
+diff --git a/pkg/http/server/server.blood b/pkg/http/server/server.blood
+index 82a0ab6..b23d9c5 100644
+--- a/pkg/http/server/server.blood
++++ b/pkg/http/server/server.blood
+@@ -483,7 +483,8 @@ priv fn accept_unix_nonblocking(listener: i32) -> i32 needs { std.sys.Unix, std.
+ priv layer UnixServerAccept: ServerAcceptOps needs { std.sys.Unix, std.sys.Net } {
+     fn accept(listener: i32) -> Accepted {
+         loop (left: u64 = ACCEPT_RETRIES) {
+-            let got = accept_retry_step(try accept_unix_nonblocking(listener), left)
++            // Unix-domain peers have no IP address.
++            let got = accept_retry_step(try { (accept_unix_nonblocking(listener)?, Option<std.sys.SocketAddr>.None) }, left)
+             if got is .Some(res) { break res }
+             continue(left - 1u64)
+         }
+diff --git a/pkg/http/server/tls_transport.blood b/pkg/http/server/tls_transport.blood
+index 7a862bd..da6267c 100644
+--- a/pkg/http/server/tls_transport.blood
++++ b/pkg/http/server/tls_transport.blood
+@@ -469,7 +469,7 @@ priv layer TlsSocketTransport(tt: TlsServerTransport): SocketTransportOps needs
+             SocketTransportOps.accept() ?? Accepted.Empty
+         }
+         match got {
+-            Accepted.Conn { fd } => {
++            Accepted.Conn { fd, peer: peer_addr } => {
+                 let now_ms: u64 = tt.now_ms.load(std.sync.Ordering.Acquire)
+                 let deadline_ms: u64 = sat_add_ms(now_ms, tt.handshake_timeout_ms)
+                 let hs_res: Result<tls.Conn, tls.Error> = try tls.Tls.accept(tt.server, seed)
+@@ -491,7 +491,7 @@ priv layer TlsSocketTransport(tt: TlsServerTransport): SocketTransportOps needs
+                 std.sync.Mutex.with<TlsServerState, ()>(tt.state, |mut st: TlsServerState| {
+                     tls_insert_peer(mut st, fd, move peer)
+                 })
+-                .Some(Accepted.Conn { fd })
++                .Some(Accepted.Conn { fd, peer: peer_addr })
+             },
+             other => {
+                 // Return unused seed to the pre-allocated pool on Empty/Retry/Starved/Failed.
+diff --git a/pkg/http/server/uring_reactor.blood b/pkg/http/server/uring_reactor.blood
+index 33f3895..934dd46 100644
+--- a/pkg/http/server/uring_reactor.blood
++++ b/pkg/http/server/uring_reactor.blood
+@@ -303,6 +303,8 @@ priv struct UringState {
+     priv accept_armed: bool = false
+     priv accept_cancel_pending: bool = false
+     priv accept_ud: u64 = 0u64
++    /// Per slot: the client address read at accept ([[Request.peer]]), beside `slots`.
++    priv peers: Vec<Option<std.sys.SocketAddr>> = Vec.new()
+     priv accept_paused_until: Option<u64> = Option.None
+     priv timeout_armed: bool = false
+     priv timeout_cancel_pending: bool = false
+@@ -820,7 +822,8 @@ priv fn ur_drive_service(mut st: UringState, router: Router, idx: u64, cur: Now)
+         ur_pop_tx(mut st.tx_pool, mut st.slots[idx].conn.tx)
+     }
+     let id = uring_conn_id(st, idx)
+-    let outcome = received_dispatch_mode(mut st.slots[idx].conn, router, id, st.cfg, cur, draining)
++    let peer: Option<std.sys.SocketAddr> = if idx < st.peers.len() { st.peers[idx] } else { .None }
++    let outcome = received_dispatch_mode(mut st.slots[idx].conn, router, id, st.cfg, cur, draining, peer)
+     uring_apply_drive_result(mut st, idx, outcome, cur.ms)
+     ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
+     if outcome is .StartSse { rejected_head: false, .. } && ServiceDispatchOps.is_pull_stream(id) {
+@@ -908,6 +911,13 @@ priv fn ur_drain_slot(mut ring: std.sys.Uring, mut st: UringState, router: Route
+     ur_after_phase_change(mut ring, mut st, idx, before, cur.ms)
+ }
+ 
++/// The client address of accepted socket `cfd` (see [[Request.peer]]), borrowing the descriptor.
++priv fn ur_peer_of(cfd: i32) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
++    let fd: std.os.Fd = std.os.from_raw(cfd)
++    defer { let _ = std.os.into_raw(move fd); }
++    try { .Some(std.sys.Net.peer_addr(fd)?) } catch { std.sys.IoError { .. } => .None }
++}
++
+ priv fn ur_on_accept_cqe(
+     mut ring: std.sys.Uring,
+     mut st: UringState,
+@@ -970,12 +980,15 @@ priv fn ur_on_accept_cqe(
+     let ng: u64 = http.uring.next_gen(mut st.gen_next)
+     let cgen: u32 = if slot_idx < st.slots.len() { st.slots[slot_idx].conn_gen } else { 1u32 }
+     let entry: UrSlot = UrSlot { fd: cfd, gen: ng, conn_gen: cgen, conn: move conn }
++    let peer: Option<std.sys.SocketAddr> = ur_peer_of(cfd)
+     if slot_idx == st.slots.len() {
+         st.slots.push(move entry)
+     } else {
+         st.free.truncate(st.free.len() - 1u64)
+         st.slots[slot_idx] = move entry
+     }
++    while st.peers.len() <= slot_idx { st.peers.push(.None) }
++    st.peers[slot_idx] = peer
+     st.open += 1u64
+     ur_sync_timer(mut st, slot_idx)
+     if !ur_arm_poll(mut ring, mut st.slots[slot_idx], mut st.gen_next, slot_idx) {
+diff --git a/pkg/http/server_tests.blood b/pkg/http/server_tests.blood
+index 8822465..98cd553 100644
+--- a/pkg/http/server_tests.blood
++++ b/pkg/http/server_tests.blood
+@@ -28,6 +28,22 @@ priv layer StopAfterReplyEx(handle: ServerHandle): Exchange {
+     }
+ }
+ 
++/// Answers with the client address the server recorded at accept, then stops the server.
++priv layer PeerEchoEx(handle: ServerHandle): Exchange {
++    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
++        b.add(Method.Get, "/peer", 1u32)?
++    }
++    fn handle(meta: RequestMeta, mut req: Request, _body: CompletedBody) -> Outcome {
++        handle.shutdown()
++        let text: str = match (meta.peer, req.peer) {
++            (.Some(.V4 { ip, port }), .Some(_)) => "v4 ${ip.bits()} $port",
++            (.Some(.V6 { port, .. }), .Some(_)) => "v6 $port",
++            _ => "none",
++        }
++        Outcome.Reply(Response.text(200u16, text))
++    }
++}
++
+ priv service ReloadMode {
+     fn next_compile() -> u64
+     fn reset(v: u64)
+@@ -2251,3 +2267,33 @@ test "BoundServer and serve_with enforce Config max_head and max_headers indepen
+         }
+     }
+ }
++
++test "BoundServer gives handlers the TCP client's address in RequestMeta.peer and Request.peer" {
++    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, SseHub.None, WorkerLane.None, PipeLane.None } {
++        let (srv, h): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { drain_ms: 100u64 })?
++        defer h.release()
++        let port: u16 = srv.port()
++        let client: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), Option.None)) {
++            .Ok(fd) => move fd,
++            .Err(err) => { srv.close(); fail err },
++        }
++        defer std.sys.Net.close_quiet(move client)
++        let client_port: u16 = match (try std.sys.Net.local_port(client)) {
++            .Ok(p) => p,
++            .Err(err) => { srv.close(); fail err },
++        }
++        if (try std.sys.Net.send(client, "GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) is .Err(err) {
++            srv.close()
++            fail err
++        }
++        let h_ex: ServerHandle = h.share()
++        defer h_ex.release()
++        provide { PeerEchoEx(h_ex), Ticker.None } {
++            srv.run()?
++        }
++        let text: str = read_all_reply(client)?
++        assert std.text.contains(text, "HTTP/1.1 200 OK")
++        // 127.0.0.1 is 2130706433; the port is the client socket's own ephemeral port.
++        assert std.text.contains(text, "\r\n\r\nv4 2130706433 $client_port")
++    }
++}
+diff --git a/std/os/net.blood b/std/os/net.blood
+index c223d3a..d092a7d 100644
+--- a/std/os/net.blood
++++ b/std/os/net.blood
+@@ -1654,6 +1654,29 @@ pub fn std.os.peer_addr(fd: std.os.Fd) -> u32 needs { std.os.Libc } fails { std.
+         if std.os.settle(got)? is .Some(value) { break value } else { continue }
+     }
+ }
++/// The address, IPv4 or IPv6 with its port, that connected socket `fd`'s peer uses: `getpeername`
++/// decoded by [[std.os.sockaddr_decode]]. Unlike [[std.os.peer_addr]], an IPv6 peer is returned
++/// rather than refused. Fails `ENOTSUP` on Windows, whose `getpeername` path is not wired here.
++pub fn std.os.peer_socket_addr(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.os.Libc } fails { std.os.Errno } {
++    if std.os.target() is .Windows {
++        fail std.os.Errno { code: std.os.ENOTSUP }
++    }
++    let raw: i32 = fd.raw
++    loop {
++        let got: std.os.Attempt<std.sys.SocketAddr> = {
++            let sin: std.os.SockAddrIn = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
++            let len: std.os.SockLen = std.os.SockLen { len: SOCKADDR_STORAGE_LEN }
++            try {
++                std.os.Libc.getpeername(raw, mut sin, mut len)?
++                std.os.Attempt.Done { value: std.os.sockaddr_decode(sin, len.len)? }
++            } catch {
++                std.os.Errno { code } => std.os.interrupted<std.sys.SocketAddr>(code)
++            }
++        }
++        if std.os.settle(got)? is .Some(value) { break value } else { continue }
++    }
++}
++
+ /// Outcome of starting a non-blocking TCP dial ([[std.os.tcp_connect_start]]).
+ ///
+ /// Both variants carry an owned, non-blocking, close-on-exec stream socket (`O_NONBLOCK` /
+diff --git a/std/sys/net.blood b/std/sys/net.blood
+index 3c66ded..ee74cbc 100644
+--- a/std/sys/net.blood
++++ b/std/sys/net.blood
+@@ -89,6 +89,13 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
+     fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError };
+     /// The port `fd` is bound to.
+     fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError };
++    /// The address, IPv4 or IPv6 with its port, of the peer connected socket `fd` talks to
++    /// (`getpeername`): the client a server or reverse proxy reports in logs and
++    /// `X-Forwarded-For`. Layers that do not override this op fail `std.os.ENOTSUP`;
++    /// [[std.sys.Net.Live]] also fails `std.os.ENOTSUP` outside Linux and macOS.
++    fn peer_addr(_fd: std.os.Fd) -> std.sys.SocketAddr fails { std.sys.IoError } {
++        fail std.sys.io_of(std.os.ENOTSUP, "")
++    }
+     /// Writes all of `bytes` to `fd`. On a non-blocking socket it can send part of `bytes` and then
+     /// fail `WouldBlock` without saying how much went out, so use `send_from` there. Empty `bytes`
+     /// returns successfully without a syscall or validating `fd`.
+@@ -770,6 +777,16 @@ pub layer std.sys.Net.Live: std.sys.Net {
+             std.os.Errno { code } => fail std.sys.io_of(code, ""),
+         }
+     }
++    fn peer_addr(fd: std.os.Fd) -> std.sys.SocketAddr fails { std.sys.IoError } {
++        if !(std.os.target() is .Linux | .MacOs) {
++            fail std.sys.io_of(std.os.ENOTSUP, "")
++        }
++        try {
++            provide { std.os.Libc } { std.os.peer_socket_addr(fd)? }
++        } catch {
++            std.os.Errno { code } => fail std.sys.io_of(code, ""),
++        }
++    }
+     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+         if (std.os.target() is .Linux | .MacOs) && bytes.len() > 0 {
+             try {
+diff --git a/std/sys/net_tests.blood b/std/sys/net_tests.blood
+index 694bed7..b993a57 100644
+--- a/std/sys/net_tests.blood
++++ b/std/sys/net_tests.blood
+@@ -3847,3 +3847,24 @@ test "Net.Live: thread-local cancel wake cell caches, drains, re-arms, and clear
+         }
+     }
+ }
++
++test "Net.Live peer_addr reports the connecting socket's loopback address and port" {
++    provide { std.sys.Net.Live } {
++        if !(std.os.target() is .Linux | .MacOs) { return }
++        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
++        defer { std.sys.Net.close(move l) ?? () }
++        let port: u16 = std.sys.Net.local_port(l)?
++        let c: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
++        defer { std.sys.Net.close(move c) ?? () }
++        let s: std.os.Fd = std.sys.Net.accept(l)?
++        defer { std.sys.Net.close(move s) ?? () }
++        // The server side sees the client: loopback, at the client's own ephemeral port.
++        let client_port: u16 = std.sys.Net.local_port(c)?
++        assert std.sys.Net.peer_addr(s)? == std.sys.SocketAddr.localhost(client_port)
++        // The client side sees the listener's port.
++        assert std.sys.Net.peer_addr(c)? == std.sys.SocketAddr.localhost(port)
++        // An unconnected listener has no peer.
++        let refused: bool = try { let _ = std.sys.Net.peer_addr(l)?; false } catch { std.sys.IoError { .. } => true }
++        assert refused
++    }
++}
+-- 
+2.43.0
+
